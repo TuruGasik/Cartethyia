@@ -123,20 +123,6 @@ export const OAUTH_INTEGRATION_CAPABILITIES = {
       async () => (await import("../integrations/freepi/freepi-catalog")).FREEPI_MODELS,
     ),
   },
-  perch: {
-    loadAdapter: async () => (await import("../integrations/perch/perch")).createPerchAdapter(),
-    loadModels: async () => (await import("../integrations/perch/perch-catalog")).PERCH_MODELS,
-    // Perch login is Supabase PKCE (Google/GitHub); the session blob
-    // (access/refresh token) is the credential, and the CLI refreshes it.
-    loadAuthentication: oauthCapability(() => import("../integrations/perch/perch-oauth"), "perchOAuthClient", { withRefresher: true }),
-    loadQuotaCollector: quotaCapability(() => import("../integrations/perch/perch-quota"), "fetchPerchQuota"),
-    // The hosted API exposes no public model list — Roost tiers are the only
-    // surface the CLI accepts, so discovery returns the static roster.
-    loadModelDiscovery: async () => async () => {
-      const { PERCH_MODELS } = await import("../integrations/perch/perch-catalog");
-      return PERCH_MODELS;
-    },
-  },
   clixad: {
     loadAdapter: async () => createApiKeyAdapter((await import("../integrations/clixad/provider")).CLIXAD_SPEC),
     loadModels: async () => (await import("../integrations/clixad/provider")).CLIXAD_DEFAULT_MODELS,
@@ -153,6 +139,30 @@ export const OAUTH_INTEGRATION_CAPABILITIES = {
         return discoverClixadModels({ baseUrl, fetcher });
       },
       async () => (await import("../integrations/clixad/provider")).CLIXAD_DEFAULT_MODELS,
+    ),
+  },
+  numes: {
+    loadAdapter: async () => createApiKeyAdapter((await import("../integrations/numes/provider")).NUMES_SPEC),
+    loadModels: async () => (await import("../integrations/numes/provider")).NUMES_DEFAULT_MODELS,
+    // Numes is a plain API-key provider (`sk-numes-...` from the dashboard);
+    // no OAuth surface. `/api/v1/models` is key-scoped and lists the whole
+    // catalog — the static roster carries only the `:free` rows and
+    // discovery returns everything the key can call, so paid rows stay
+    // addable by hand.
+    // `GET /api/v1/key` reports the key's usage counters and optional spend
+    // cap; the account balance endpoint wants a management key, which is a
+    // different credential than the inference key stored here.
+    loadQuotaCollector: quotaCapability(() => import("../integrations/numes/numes-quota"), "fetchNumesQuota"),
+    loadModelDiscovery: async () => withStaticRosterFallback(
+      async ({ baseUrl, credential, fetcher }) => {
+        const { discoverNumesModels } = await import("../integrations/numes/provider");
+        return discoverNumesModels({
+          baseUrl,
+          ...(credential === undefined ? {} : { credential }),
+          ...(fetcher === undefined ? {} : { fetcher }),
+        });
+      },
+      async () => (await import("../integrations/numes/provider")).NUMES_DEFAULT_MODELS,
     ),
   },
 };

@@ -189,8 +189,16 @@ export async function fetchKiroQuota(
       signal: AbortSignal.timeout(15_000),
     });
     if (!response.ok) {
-      await response.text().catch(() => "");
       if (response.status === 401 || response.status === 403) sawAuthRefusal = true;
+      // A 400 refuses the query shape — an unresolved `profileArn`, the
+      // resourceType, the region — not the credential. The account stays ACTIVE
+      // and routable, so report it without an error: flagging `quota_fetch_failed`
+      // (and parking after three passes) cooled working accounts over a usage
+      // read they do not need to route. The sweep still retries next pass, and a
+      // resolved profile answers 200.
+      if (response.status === 400) {
+        return { source: "kiro", plan: null, windows: [], error: null };
+      }
       lastError = `management-get: HTTP ${response.status}`;
     } else {
       const payload = await response.json().catch(() => undefined);
@@ -211,5 +219,10 @@ export async function fetchKiroQuota(
       error: "Kiro rejected the stored credential for usage. Reconnect the account if this persists.",
     };
   }
-  return { source: "kiro", plan: null, windows: [], error: lastError };
+  return {
+    source: "kiro",
+    plan: null,
+    windows: [],
+    error: lastError,
+  };
 }

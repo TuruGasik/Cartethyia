@@ -45,14 +45,16 @@ function upstream(message: string, extra: Record<string, unknown> = {}): Gateway
 }
 
 describe("account error classification", () => {
-  test("a model-scoped throttle reports itself as not routing-visible", () => {
+  test("a rate limit with a stated window reports itself as mutating", () => {
     // Rate limits are (account, model) scoped in this module: the account
     // stays routable for every other model, so `status` and `cooldownUntil`
-    // never move.
+    // never move. The stated window is what makes the verdict mutate at all —
+    // an unstated one is a skip (see below).
     const classification = classifyAccountError(upstream("rate limit exceeded"), {
       origin: "upstream",
       scope: "account",
       credentialEvidence: true,
+      retryAfterMs: 120_000,
     });
     expect(classification.category).toBe("rate_limit_transient");
     expect(classification.mutatesAccount).toBe(true);
@@ -71,15 +73,29 @@ describe("account error classification", () => {
     expect(classification.routesVisible).toBe(true);
   });
 
-  test("a non-mutating classification is still reported", () => {
-    // Scope "provider" with no credential evidence: recognised, but nothing is
-    // written, so there is nothing for routing to learn.
+  test("an unstated 429 is a skip at any scope", () => {
+    // Scope "provider" with no credential evidence and no stated window: the
+    // upstream named no time to wait out, so the account is neither parked nor
+    // flagged — the audit row is the only record.
     const classification = classifyAccountError(upstream("rate limit exceeded"), {
       origin: "upstream",
       scope: "provider",
     });
-    // A rate limit mutates at provider scope too: the streak must advance or
-    // the most common throttle never escalates.
+    expect(classification.mutatesAccount).toBe(false);
+    expect(classification.cooldownMs).toBe(0);
+    expect(classification.retryAt).toBeNull();
+  });
+
+  test("a provider-scoped stated window still mutates", () => {
+    // The streak must advance for the most common throttle, and provider
+    // scope is what a stream frame with no credential detail classifies as —
+    // the stated window is what makes that frame park its (account, model)
+    // pair instead of being discarded.
+    const classification = classifyAccountError(upstream("rate limit exceeded"), {
+      origin: "upstream",
+      scope: "provider",
+      retryAfterMs: 120_000,
+    });
     expect(classification.mutatesAccount).toBe(true);
   });
 });
@@ -100,7 +116,7 @@ describe("model cooldown route snapshot invalidation", () => {
     await world?.cleanup();
   });
 
-  test("Qoder virtual model rate limits evict a cached route and then exclude only that pair", async () => {
+  test("a model-scoped rate limit evicts a cached route and then excludes only that pair", async () => {
     const before = await routeService.getSnapshot();
     const candidate = before.candidates.find(
       (row) => row.provider_account_id === world.accountId && row.model_id === world.modelId,
@@ -110,16 +126,19 @@ describe("model cooldown route snapshot invalidation", () => {
     await reportAttemptOutcome(getDb(), {
       accountId: world.accountId,
       modelId: "deepseek-v4.1-flash",
-      error: new GatewayError("quota_exceeded", 429, "Qoder rate limit exceeded", {
-        providerId: "qoder",
+      error: new GatewayError("quota_exceeded", 429, "rate limit exceeded", {
+        providerId: "some-provider",
         providerStatus: 429,
         providerCode: "rate_limit_exceeded",
       }, "upstream"),
       evidence: {
         origin: "upstream",
         scope: "provider",
-        providerId: "qoder",
+        providerId: "some-provider",
         statusCode: 429,
+        // A stated window is what makes a rate-limit verdict mutate at all —
+        // an unstated one is a skip, and no pair would be cooled here.
+        retryAfterMs: 300_000,
       },
       snapshotService: routeService,
     });
@@ -285,11 +304,11 @@ describe("model cooldown route snapshot invalidation", () => {
 
 describe("a queued upstream is capacity, not a dead credential", () => {
   /**
-   * The reported failure: Qoder answers `403 {"code":"10605", ...}` with
-   * `isQueued:true` and a `queueCount`. The 403 made the generic auth arm
-   * claim it, so a healthy account was parked as `auth_invalidated` — the
-   * console's "Re-login required" — purely because the provider was busy.
-   * The credential was never rejected; refreshing it cannot shorten a queue.
+   * The reported failure shape: a `403` carrying `isQueued:true` and a
+   * `queueCount`. The 403 made the generic auth arm claim it, so a healthy
+   * account was parked as `auth_invalidated` — the console's "Re-login
+   * required" — purely because the provider was busy. The credential was
+   * never rejected; refreshing it cannot shorten a queue.
    */
   const queued = (): GatewayError =>
     new GatewayError(
@@ -304,7 +323,7 @@ describe("a queued upstream is capacity, not a dead credential", () => {
     const classification = classifyAccountError(queued(), {
       origin: "upstream",
       scope: "account",
-      providerId: "qoder",
+      providerId: "some-provider",
       modelId: "deepseek-v4.1-flash",
     });
     expect(classification.category).toBe("model_capacity");
@@ -318,7 +337,7 @@ describe("a queued upstream is capacity, not a dead credential", () => {
       origin: "upstream",
       scope: "account",
       credentialEvidence: true,
-      providerId: "qoder",
+      providerId: "some-provider",
       modelId: "deepseek-v4.1-flash",
     });
     expect(classification.category).not.toBe("auth_invalidated");
@@ -336,7 +355,7 @@ describe("a queued upstream is capacity, not a dead credential", () => {
     const classification = classifyAccountError(error, {
       origin: "upstream",
       scope: "account",
-      providerId: "qoder",
+      providerId: "some-provider",
       modelId: "deepseek-v4.1-flash",
     });
     expect(classification.category).toBe("model_capacity");
@@ -355,9 +374,12 @@ describe("a queued upstream is capacity, not a dead credential", () => {
     const classification = classifyAccountError(error, {
       origin: "upstream",
       scope: "account",
-      providerId: "qoder",
+      providerId: "some-provider",
     });
-    expect(classification.category).toBe("auth_invalidated");
+    // A bare credential rejection is the *recoverable* verdict: it cools the
+    // account down rather than claiming the terminal `auth_invalidated` state.
+    expect(classification.category).toBe("auth_rejected");
+    expect(classification.status).toBe("cooldown");
   });
 });
 
@@ -371,11 +393,13 @@ describe("Trae upstream auth verdict 1001", () => {
       "upstream" as never,
     );
 
-  test("is auth_invalidated, not the unknown fallback", () => {
+  test("is auth_rejected (recoverable cooldown), not the unknown fallback", () => {
     // The 1001 code is numeric, so the bare-401/403 credential arm normally
     // refuses to claim it. Without the explicit Trae recognition the account
     // fell to `unknown` with `mutatesAccount: false` — it stayed in rotation
     // and was re-dialled on every request despite the upstream's auth verdict.
+    // The verdict is recoverable: no revocation was named, so the account
+    // cools down as `auth_rejected` rather than parking as `auth_invalidated`.
     const classification = classifyAccountError(trae1001(), {
       origin: "upstream",
       scope: "account",
@@ -385,7 +409,7 @@ describe("Trae upstream auth verdict 1001", () => {
       credentialEvidence: true,
       statusCode: 401,
     });
-    expect(classification.category).toBe("auth_invalidated");
+    expect(classification.category).toBe("auth_rejected");
     expect(classification.mutatesAccount).toBe(true);
     expect(classification.routesVisible).toBe(true);
   });
@@ -457,7 +481,7 @@ describe("an unclassified failure is a cooldown, never a parked account", () => 
     const classification = classifyAccountError(error, {
       origin: "upstream",
       scope: "account",
-      providerId: "qoder",
+      providerId: "some-provider",
     });
     expect(classification.category).toBe("unknown");
     expect(classification.status).toBe("cooldown");
@@ -502,30 +526,62 @@ describe("a reset window the upstream stated in structured fields", () => {
     expect(classification.cooldownMs).toBeGreaterThan(900_000);
   });
 
-  test("reads a relative reset the caller passes directly", () => {
+  test("a stated window is honored verbatim, not floored up to the fallback", () => {
+    // `resets_in_seconds: 600` is the provider's own statement, and the flag
+    // must carry that time: "Cooldown (in 10m)" names a window the upstream
+    // actually stated, instead of a 15-minute floor invented here. The raw
+    // stated value stays visible on the classification too.
     const classification = classifyAccountError(
       new GatewayError("upstream_error" as never, 429, "rate limit exceeded"),
       { ...evidence, statusCode: 429, upstreamBody: { resets_in_seconds: 600 } },
     );
     expect(classification.cooldownMs).toBe(600_000);
+    expect(classification.statedCooldownMs).toBe(600_000);
+    expect(classification.providerStated).toBe(true);
+    expect(classification.mutatesAccount).toBe(true);
+  });
+
+  test("a one-second retry_after is a skip, not a cooldown", () => {
+    // The reported OpenRouter shape: `retry_after_seconds: 1` is a "retry
+    // shortly" nudge, not a parking window. Flooring it up to the configured
+    // cooldown once flagged the account "Rate limited" for a window ten times
+    // longer than the upstream named — and the pill outlived the cooldown with
+    // no time behind it. Below one sweep tick the verdict is a skip.
+    const classification = classifyAccountError(
+      new GatewayError("upstream_error" as never, 429, "rate limit exceeded"),
+      {
+        ...evidence,
+        statusCode: 429,
+        upstreamBody: { error: { retry_after_seconds: 1 } },
+      },
+    );
+    expect(classification.category).toBe("rate_limit_transient");
+    expect(classification.mutatesAccount).toBe(false);
+    expect(classification.cooldownMs).toBe(0);
+    expect(classification.retryAt).toBeNull();
+    expect(classification.statedCooldownMs).toBe(1_000);
   });
 
   test("a reset already in the past is not a window", () => {
     // A stale `resets_at` would otherwise compute a negative delay and, at
-    // worst, return the account to rotation immediately.
+    // worst, return the account to rotation immediately. With no usable window
+    // stated the verdict is a skip — there is no fallback cooldown to fall
+    // back to anymore.
     const classification = classifyAccountError(
       withRawBody("rate limit exceeded", JSON.stringify({ error: { resets_at: 1 } })),
       { ...evidence, statusCode: 429 },
     );
-    expect(classification.cooldownMs).toBe(900_000);
+    expect(classification.mutatesAccount).toBe(false);
+    expect(classification.cooldownMs).toBe(0);
   });
 
-  test("a body that is not JSON keeps the fallback", () => {
+  test("a body that is not JSON states no window, so the verdict is a skip", () => {
     const classification = classifyAccountError(
       withRawBody("rate limit exceeded", "<html>not json</html>"),
       { ...evidence, statusCode: 429 },
     );
-    expect(classification.cooldownMs).toBe(900_000);
+    expect(classification.mutatesAccount).toBe(false);
+    expect(classification.cooldownMs).toBe(0);
   });
 });
 
@@ -541,7 +597,9 @@ describe("GitHub Copilot not-licensed verdict", () => {
 
   test("disables the account instead of cycling a cooldown", () => {
     // The health log showed exactly this: `unauthorized: not licensed to use
-    // Copilot` on `gpt-6-luna`, cycling active → cooldown → active forever.
+    // Copilot` on `gpt-6-luna`, cycling active → cooldown → active forever. A
+    // ban is the one verdict that stays permanently disabled — only an
+    // operator can recover it.
     const classification = classifyAccountError(githubUpstream("unauthorized: not licensed to use Copilot"), {
       origin: "upstream",
       scope: "account",
@@ -596,7 +654,7 @@ describe("GitHub Copilot not-licensed verdict", () => {
       statusCode: 401,
       credentialEvidence: true,
     });
-    expect(classification.category).toBe("auth_invalidated");
+    expect(classification.category).toBe("auth_rejected");
     expect(classification.status).toBe("cooldown");
   });
 });

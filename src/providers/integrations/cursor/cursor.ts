@@ -27,6 +27,8 @@
 import { randomUUID } from "node:crypto";
 import { resolveCursorClientVersion, resolveCursorHeartbeatMs, resolveCursorWireTrace } from "../../../config/runtime";
 import { log } from "../../../observability/logger";
+import { resolveInboundSessionId } from "../../operations/session-resolution";
+import { GatewayError, type GatewayErrorCode } from "../../../protocol/gateway-error";
 import {
   canContainToolResult,
   joinTextParts,
@@ -44,7 +46,7 @@ import {
   type ProviderDispatchContext,
   type ProviderDispatchTarget,
 } from "../../provider-contracts";
-import { classifyCursorThrown } from "./cursor-errors";
+import { classifyCursorThrown, type CursorFailure } from "./cursor-errors";
 import {
   CURSOR_DEFAULT_CONTEXT_TOKENS,
   resolveCursorModelPair,
@@ -202,9 +204,11 @@ interface CursorHistoryBuildInput {
  * action; a request that instead ends in tool results keeps its full history
  * and resumes the run instead. Tool result names are recovered from the
  * assistant tool-call that precedes them — the canonical `toolResult` part
- * carries only the call id.
+ * carries only the call id. Exported for the rebuild tests: the mixed-turn
+ * pairing contract ("a `tool_result` riding the final user turn still reaches
+ * the transcript") is what keeps Messages-origin tool loops alive.
  */
-async function toCursorHistory(request: CanonicalRequest, context: ProviderDispatchContext): Promise<CursorHistoryBuildInput> {
+export async function toCursorHistory(request: CanonicalRequest, context: ProviderDispatchContext): Promise<CursorHistoryBuildInput> {
   const toolNames = new Map<string, string>();
   for (const message of request.messages) {
     for (const call of toolCallParts(message)) toolNames.set(call.call_id, call.name);
@@ -267,6 +271,25 @@ async function toCursorHistory(request: CanonicalRequest, context: ProviderDispa
         content.push({ type: "image", mediaType: image.mimeType, data: Buffer.from(image.data).toString("base64") });
       }
       if (content.length > 0) history.push({ role: "user", content });
+    }
+  }
+
+  // A Messages-origin caller sends `tool_result` blocks and the follow-up
+  // text in ONE user turn. The promoted active turn must not swallow those
+  // results: they answer the assistant calls in the history above and keep
+  // the transcript paired — without them the rebuild refuses the history
+  // ("tool result ... has no matching tool call") and every second round of
+  // a tool loop fails outright. Only the turn's text/images ride the live
+  // user action.
+  if (active !== undefined) {
+    for (const part of toolResultParts(active)) {
+      history.push({
+        role: "tool",
+        toolCallId: part.call_id,
+        toolName: toolNames.get(part.call_id) ?? "",
+        result: resultText(part),
+        isError: part.is_error === true,
+      });
     }
   }
 
@@ -435,6 +458,13 @@ class CursorTurnPump {
 
   /** Tears the pump down without a resume (transport abort included). */
   dispose(reason: string): void {
+    // Pair every still-held call with an error answer while the transport may
+    // still carry it: an unpaired call is stripped from every rebuilt
+    // transcript, and a never-answered exec id leaves the server waiting on a
+    // frame that will never come. Best-effort — a dead transport swallows.
+    for (const answer of this.relay.flushOpenToolCalls()) {
+      void this.transport?.write(answer).catch(() => undefined);
+    }
     this.queue.close();
     this.transport?.abort(reason);
   }
@@ -450,10 +480,15 @@ class CursorTurnPump {
   #answerKv(kv: KvServerMessage, transport: CursorRunTransport): void {
     // The generated interface types ids and bytes optional; the decode layer
     // materialises them, and a frame that somehow lost its payload is dropped
-    // rather than answered with garbage.
+    // rather than answered with garbage. Dropping leaves the server's blob
+    // fetch waiting forever, so the drop is logged — this branch should be
+    // unreachable, and if it fires it is evidence of a decode-layer gap.
     if (kv.getBlobArgs !== undefined) {
       const blobId = kv.getBlobArgs.blobId;
-      if (!(blobId instanceof Uint8Array)) return;
+      if (!(blobId instanceof Uint8Array)) {
+        log.warn("cursor: KV get_blob frame lost its blob id; left unanswered");
+        return;
+      }
       const answer = answerKvRequest({ kind: "get", id: kv.id ?? 0, blobId }, this.#store);
       void transport.write({ kvClientMessage: answer }).catch(() => undefined);
       return;
@@ -461,7 +496,10 @@ class CursorTurnPump {
     if (kv.setBlobArgs !== undefined) {
       const blobId = kv.setBlobArgs.blobId;
       const blobData = kv.setBlobArgs.blobData;
-      if (!(blobId instanceof Uint8Array) || !(blobData instanceof Uint8Array)) return;
+      if (!(blobId instanceof Uint8Array) || !(blobData instanceof Uint8Array)) {
+        log.warn("cursor: KV set_blob frame lost its id or payload; left unanswered");
+        return;
+      }
       const answer = answerKvRequest({ kind: "set", id: kv.id ?? 0, blobId, blobData }, this.#store);
       void transport.write({ kvClientMessage: answer }).catch(() => undefined);
     }
@@ -543,6 +581,54 @@ function failureCategory(): string {
   return "upstream";
 }
 
+/**
+ * Maps a Cursor failure policy to the public `stop_details` frame the
+ * terminal failed event carries. `attempt-finalize.terminalFailure` reads
+ * `stop_details.code` to map `quota_exceeded` → 429 and
+ * `authentication_failed` → 401; anything else stays `transport_unavailable`
+ * 502. This is the one place the Cursor policy vocabulary becomes the public
+ * gateway vocabulary.
+ */
+function cursorFailureStop(
+  failure: CursorFailure,
+): { code: string; status: number } {
+  switch (failure.policy) {
+    case "quota":
+      return { code: "quota_exceeded", status: 429 };
+    case "auth":
+      return { code: "authentication_failed", status: 401 };
+    case "abort":
+      return { code: "transport_closed", status: 499 };
+    default:
+      return { code: "transport_unavailable", status: 502 };
+  }
+}
+
+/**
+ * The typed upstream `GatewayError` for a failure observed *before* the
+ * dispatch committed (no `response_start` surfaced yet). Throwing it lets the
+ * attempt loop fail over to the next candidate instead of emitting an error
+ * into a stream the client already sees as successful — the 502 hole that
+ * made every Cursor upstream refusal final before the attempt loop could
+ * rotate. Auth/quota verdicts carry `credentialEvidence` so the account
+ * health classifier cools/parks the concrete account.
+ */
+function cursorFailureGatewayError(failure: CursorFailure): GatewayError {
+  const stop = cursorFailureStop(failure);
+  const credentialEvidence = failure.policy === "quota" || failure.policy === "auth";
+  return new GatewayError(
+    stop.code as GatewayErrorCode,
+    stop.status,
+    failure.message,
+    {
+      providerId: "cursor",
+      providerCode: failure.name ?? (failure.code === undefined ? "" : String(failure.code)),
+      ...(credentialEvidence ? { credentialEvidence: true } : {}),
+    },
+    "upstream",
+  );
+}
+
 // ── the adapter ──
 
 export class CursorAdapter implements ProviderAdapter {
@@ -575,7 +661,21 @@ export class CursorAdapter implements ProviderAdapter {
     const pair = resolveCursorModelPair(route);
     const modelKey = candidate.model_id;
 
-    const conversationId = request.conversation_id ?? request.session_id ?? randomUUID();
+    // The parked-run key must be stable across the requests of one tool loop.
+    // Wire-level conversation ids first (the harness and Responses callers
+    // carry them), then the gateway's cross-surface session resolver —
+    // inbound session headers (`x-opencode-session`,
+    // `x-claude-code-session-id`, `prompt_cache_key`, …), the Responses
+    // `conversation.conversation_id`, and finally a hash of the opening turn,
+    // which is constant for the life of one stateless conversation. Without
+    // this, a stateless caller minted a fresh id per request and every tool
+    // round rebuilt from history while the parked run — and the routing
+    // lease it holds — leaked until a same-key peek that never came.
+    const conversationId =
+      request.conversation_id ??
+      request.session_id ??
+      resolveInboundSessionId(context, request) ??
+      randomUUID();
     const session = sessionKey(context, conversationId);
     const results = trailingToolResults(request);
 
@@ -599,10 +699,27 @@ export class CursorAdapter implements ProviderAdapter {
     context.abort_signal.addEventListener("abort", onAbort, { once: true });
 
     try {
-      yield { type: "response_start", sequence_number: nextSeq(), model: request.model, response_id: responseId };
+      // `response_start` is deliberately NOT emitted here. The stream contract
+      // is "a returned stream never fails over": returning a `Response`
+      // commits this candidate, so an upstream failure observed before the
+      // first real event must be throwable pre-commit. Both the fresh-run loop
+      // and `consumePump` yield `response_start` only once the first real pump
+      // item has arrived — so `failed` as the first item throws the typed
+      // upstream verdict and lets the attempt loop rotate.
 
       // ── in-band resume ──
-      const parked = results.length > 0 ? parkedRegistry.peek(session) : undefined;
+      // omp discipline: a follow-up request resumes the held run only when it
+      // ENDS on pure tool results. A Messages caller that sends `tool_result`
+      // blocks together with follow-up text in one user turn cannot resume —
+      // the held run would consume the results while the text never reaches
+      // the model — so such a request supersedes the park and rebuilds, which
+      // (unlike the resume) carries both the results and the text.
+      const lastMessage = request.messages.at(-1);
+      const pureResultsTrail =
+        results.length > 0 &&
+        (lastMessage === undefined ||
+          !lastMessage.content.some((part) => part.kind === "text" || part.kind === "image"));
+      const parked = pureResultsTrail ? parkedRegistry.peek(session) : undefined;
       if (parked !== undefined) {
         const resume: ParkedRunResults = {
           conversationId: session,
@@ -622,6 +739,7 @@ export class CursorAdapter implements ProviderAdapter {
               nextSeq,
               responseId,
               wireModelId: pair.requestedModel.modelId,
+              model: request.model,
               modelKey,
               onSessionEnd: () => {
                 cursorPumps.delete(session);
@@ -720,10 +838,13 @@ export class CursorAdapter implements ProviderAdapter {
           if (result.status === "failed") {
             pump.queue.push({ kind: "failed", failure: result.failure });
             // A dead run cannot be resumed: release the parked entry if one
-            // exists (a no-op otherwise) so the lease travels home, and drop
-            // the pump so the next request opens fresh.
+            // exists (a no-op otherwise) so the lease travels home, drop the
+            // pump so the next request opens fresh, and close the queue so a
+            // waiting consumer observes the end instead of hanging.
             cursorPumps.delete(session);
             parkedRegistry.release(session, "cursor run failed while parked");
+            pump.queue.close();
+            pump.transport?.abort("cursor run failed while parked");
           }
         })
         .catch((error) => {
@@ -736,10 +857,37 @@ export class CursorAdapter implements ProviderAdapter {
       cursorPumps.set(session, pump);
 
       let sawTurnEnd = false;
+      let started = false;
       for (;;) {
         const next = await pump.queue.next();
-        if (next.done) break;
+        if (next.done) {
+          if (!started) {
+            // The queue closed before producing anything (the turn crashed or
+            // the transport cut before a frame landed). Nothing has been
+            // surfaced — this is a pre-commit failure, so fail over.
+            throw new GatewayError(
+              "transport_unavailable",
+              502,
+              "Cursor run ended before producing a result",
+              { providerId: "cursor" },
+              "upstream",
+            );
+          }
+          break;
+        }
         const item = next.value;
+        if (!started) {
+          if (item.kind === "failed") {
+            // The first real pump item is a failure: no `response_start` has
+            // been surfaced, so the attempt loop can still fail over to the
+            // next candidate. Throw the mapped upstream verdict instead of
+            // emitting an error into a stream the client already sees as
+            // successful.
+            throw cursorFailureGatewayError(item.failure);
+          }
+          started = true;
+          yield { type: "response_start", sequence_number: nextSeq(), model: request.model, response_id: responseId };
+        }
         if (item.kind === "text") {
           yield { type: "content_delta", sequence_number: nextSeq(), content: { kind: "text", text: item.text } };
           continue;
@@ -802,17 +950,25 @@ export class CursorAdapter implements ProviderAdapter {
             sequence_number: nextSeq(),
             state: "complete",
             stop_reason: "tool_use",
+            // The upstream turn is still open (its `turn_ended` usage arrives
+            // with the resuming request), so the interim response must not
+            // be estimated and billed as a finished turn.
+            usage_deferred: true,
             response_id: responseId,
           };
           return;
         }
-        // failed
+        // failed — mid-stream: a result was already surfaced, so the stream is
+        // committed. Emit the in-band error terminal with the mapped
+        // `stop_details`; `terminalFailure` reads them to preserve the
+        // upstream's code/status on the client envelope.
         log.warn("cursor: run failed", {
           policy: item.failure.policy,
           name: item.failure.name ?? "",
           code: item.failure.code ?? "",
           message: item.failure.message,
         });
+        const stop = cursorFailureStop(item.failure);
         yield {
           type: "error",
           sequence_number: nextSeq(),
@@ -825,6 +981,7 @@ export class CursorAdapter implements ProviderAdapter {
           sequence_number: nextSeq(),
           state: "failed",
           stop_reason: "error",
+          stop_details: { code: stop.code, status: stop.status, message: item.failure.message },
           response_id: responseId,
         };
         break;
@@ -848,14 +1005,25 @@ async function* consumePump(
     readonly nextSeq: () => number;
     readonly responseId: string;
     readonly wireModelId: string;
+    readonly model?: string;
     readonly modelKey: string;
     readonly onSessionEnd: () => void;
     readonly onReleased: () => void;
   },
 ): AsyncGenerator<CanonicalEvent> {
+  let started = false;
   for (;;) {
     const next = await pump.queue.next();
     if (next.done) {
+      if (!started) {
+        throw new GatewayError(
+          "transport_unavailable",
+          502,
+          "Cursor run ended before producing a result",
+          { providerId: "cursor" },
+          "upstream",
+        );
+      }
       yield {
         type: "terminal",
         sequence_number: scope.nextSeq(),
@@ -867,6 +1035,16 @@ async function* consumePump(
       return;
     }
     const item = next.value;
+    if (!started) {
+      if (item.kind === "failed") throw cursorFailureGatewayError(item.failure);
+      started = true;
+      yield {
+        type: "response_start",
+        sequence_number: scope.nextSeq(),
+        model: scope.model ?? scope.wireModelId,
+        response_id: scope.responseId,
+      };
+    }
     if (item.kind === "text") {
       yield { type: "content_delta", sequence_number: scope.nextSeq(), content: { kind: "text", text: item.text } };
       continue;
@@ -928,6 +1106,9 @@ async function* consumePump(
         sequence_number: scope.nextSeq(),
         state: "complete",
         stop_reason: "tool_use",
+        // Same deferred-usage contract as the fresh park above: the upstream
+        // turn is still open across the request boundary.
+        usage_deferred: true,
         response_id: scope.responseId,
       };
       return;
@@ -938,6 +1119,7 @@ async function* consumePump(
       code: item.failure.code ?? "",
       message: item.failure.message,
     });
+    const stop = cursorFailureStop(item.failure);
     yield {
       type: "error",
       sequence_number: scope.nextSeq(),
@@ -950,6 +1132,7 @@ async function* consumePump(
       sequence_number: scope.nextSeq(),
       state: "failed",
       stop_reason: "error",
+      stop_details: { code: stop.code, status: stop.status, message: item.failure.message },
       response_id: scope.responseId,
     };
     scope.onSessionEnd();

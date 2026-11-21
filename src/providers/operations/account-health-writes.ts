@@ -12,7 +12,10 @@ import {
   latestDeadlineMs,
   unsupportedModelCooldownMs,
 } from "./account-error-classification";
-import { resolveAccountDisabledRecoveryMs } from "../../config/cooldowns";
+import {
+  resolveAccountDisabledRecoveryMs,
+  resolveAccountRateLimitCooldownMs,
+} from "../../config/cooldowns";
 import type { AccountErrorClassification, AccountFailureEvidence } from "./account-error-classification";
 import { resolveCooldownRule } from "./cooldown-rules";
 import { mapPlanToTier } from "./account-tier";
@@ -86,6 +89,65 @@ async function withTransaction<T>(
   }
 }
 
+/**
+ * How long an identical non-mutating failure is compressed into the first
+ * audit row. Non-mutating verdicts fire per request — a fleet-wide throttle
+ * with no stated window, a saturated gateway — so without a floor one busy
+ * minute floods the log with identical rows. This is the same duplication the
+ * model-scoped path's `alreadyCooling` check exists to prevent, applied to the
+ * arm that has no cooldown to check against. Process-local and best-effort:
+ * the log is an audit surface, not a contract.
+ */
+const NON_MUTATING_EVENT_DEDUPE_MS = 5 * 60_000;
+
+/** Last write per `${accountId}:${category}` for the dedupe window above. */
+const nonMutatingEventStamps = new Map<string, number>();
+
+/**
+ * True when an identical non-mutating failure was already recorded inside the
+ * dedupe window and the repeat should not be written again. Records the stamp
+ * when the event does go out.
+ */
+function suppressRepeatedAccountEvent(accountId: string, category: string): boolean {
+  const key = `${accountId}:${category}`;
+  const now = Date.now();
+  const last = nonMutatingEventStamps.get(key);
+  if (last !== undefined && now - last < NON_MUTATING_EVENT_DEDUPE_MS) return true;
+  if (nonMutatingEventStamps.size > 8192) {
+    for (const [staleKey, at] of nonMutatingEventStamps) {
+      if (now - at >= NON_MUTATING_EVENT_DEDUPE_MS) nonMutatingEventStamps.delete(staleKey);
+    }
+  }
+  nonMutatingEventStamps.set(key, now);
+  return false;
+}
+
+/** Drops the dedupe stamps for one account so a fresh failure logs again. */
+function clearNonMutatingEventStamps(accountId: string): void {
+  for (const key of nonMutatingEventStamps.keys()) {
+    if (key.startsWith(`${accountId}:`)) nonMutatingEventStamps.delete(key);
+  }
+}
+
+/** The account's own status, for rendering a failure that did not move it. */
+async function readAccountStatus(
+  db: CartethyiaDatabase,
+  accountId: string,
+): Promise<"active" | "cooldown" | "disabled" | undefined> {
+  try {
+    const rows = await db
+      .select({ status: providerAccounts.status })
+      .from(providerAccounts)
+      .where(eq(providerAccounts.id, accountId))
+      .limit(1);
+    return rows[0]?.status as "active" | "cooldown" | "disabled" | undefined;
+  } catch {
+    // A failed read must not lose the audit row: fall back to the
+    // classification's shape, exactly as this branch rendered before.
+    return undefined;
+  }
+}
+
 /** Persists one classified failure to the account row and appends a health event. */
 export async function recordAccountFailure(
   db: CartethyiaDatabase,
@@ -97,30 +159,40 @@ export async function recordAccountFailure(
   /**
    * Logged even when the classification does not mutate the account.
    *
-   * `rate_limit_transient` seen on a stream frame carries no credential
-   * detail, so it classifies at provider scope and `mutatesAccount` is false
-   * — nothing is cooled and the account stays `active`. That part is correct:
-   * the upstream's own remedy ("switch to the other models") only works if the
-   * account keeps serving. But this returned without writing anything, so a
+   * `rate_limit_transient` with no usable stated window is a skip verdict: the
+   * account is not parked and not flagged, so without this branch a
    * rate-limited request showed up in the request log while the account's
    * health log stayed empty — a symptom with no recorded cause.
    *
-   * The row is the whole point of this branch: it records the failure without
-   * moving the account. Both status sides are the classification's own, so the
-   * dialog names the cause without claiming a transition that never happened.
+   * The row records the failure without moving the account, so its status
+   * sides are the *account's own* — read here, not taken from the
+   * classification. The classification's `status` names the shape the verdict
+   * would have applied ("cooldown" for every throttle arm), and rendering that
+   * on a never-mutated row claimed cooldowns that never happened: the dialog
+   * showed "Account status: ACTIVE" above `logged · cooldown` rows. One
+   * projected read — the same read the mutating path already pays — buys the
+   * honest rendering for every non-mutating arm.
    */
   if (!classification.mutatesAccount) {
-    void writeHealthEvent(db, {
-      entityKind: "account",
-      accountId,
-      fromStatus: classification.status,
-      toStatus: classification.status,
-      reason: classification.reason,
-      errorCategory: classification.category,
-      modelId: options?.modelId ?? null,
-      createdAt: new Date(),
-    }).catch(() => undefined);
-    return classification;
+    const accountStatus = await readAccountStatus(db, accountId);
+    if (!suppressRepeatedAccountEvent(accountId, classification.category)) {
+      void writeHealthEvent(db, {
+        entityKind: "account",
+        accountId,
+        fromStatus: accountStatus ?? classification.status,
+        toStatus: accountStatus ?? classification.status,
+        reason: classification.reason,
+        errorCategory: classification.category,
+        modelId: options?.modelId ?? null,
+        createdAt: new Date(),
+      }).catch(() => undefined);
+    }
+    // The classifier's `routesVisible` default is deliberately conservative;
+    // the writer owns the honest answer. This branch wrote no column routing
+    // reads — no status, no deadline, no model cooldown — so a skip verdict
+    // must not trigger a snapshot rebuild, or a fleet-wide unstated throttle
+    // would rebuild the routing snapshot once per request.
+    return { ...classification, routesVisible: false };
   }
 
   const persist = async (client: CartethyiaDatabase): Promise<AccountErrorClassification | null> => {
@@ -180,19 +252,29 @@ export async function recordAccountFailure(
       effective.status === "cooldown" &&
       effective.mutatesAccount &&
       options?.origin === "upstream";
+    // The gate reads the provider's *own* stated window (`statedCooldownMs`),
+    // not `cooldownMs`: the rate-limit arm floors a trivially short
+    // `retry_after` up to the configured cooldown, and judging the floored
+    // value here would auto-disable on exactly the sub-5-minute windows D04
+    // exists to protect (e.g. Inception's per-minute limit).
+    const statedWindowMs = effective.statedCooldownMs ?? effective.cooldownMs;
     const statedTooShort =
       effective.providerStated === true &&
-      effective.cooldownMs > 0 &&
-      effective.cooldownMs < AUTO_DISABLE_STATED_MIN_MS;
+      statedWindowMs > 0 &&
+      statedWindowMs < AUTO_DISABLE_STATED_MIN_MS;
     let autoDisableActive = false;
     if (autoDisableTarget && !statedTooShort) {
       autoDisableActive = await autoDisableRateLimitedEnabled(client, account.tenantId);
     }
-    // Rewritten classification used by the write paths below.
+    // Rewritten classification used by the write paths below. The intercept
+    // lands as a *timed cooldown* on the recovery window — not `disabled` — so
+    // an automatic verdict can never park the account as permanently unusable;
+    // the sweep brings it back once the window elapses. The marker still names
+    // the auto-disable origin for diagnostics and legacy recovery.
     const interception = autoDisableActive
       ? {
           ...effective,
-          status: "disabled" as const,
+          status: "cooldown" as const,
           cooldownMs: resolveAccountDisabledRecoveryMs(),
           ruleSource: "fallback" as const,
         }
@@ -454,6 +536,10 @@ export async function recordAccountSuccess(
     // the reference gateways' too.
     const blockHits = account.modelBlockHits as Record<string, number> | null;
     const hasBlockHits = blockHits !== null && Object.keys(blockHits).length > 0;
+    // A success between failures is a real flap, not a continuing storm: drop
+    // this account's non-mutating dedupe stamps so the next refusal logs a
+    // fresh row instead of being compressed into the earlier one.
+    if (hadFailures) clearNonMutatingEventStamps(accountId);
     await client
       .update(providerAccounts)
       .set({
@@ -712,6 +798,21 @@ export async function applyAccountVerdict(
         if (isOperatorDisable) return false;
       }
       const now = verdict.createdAt ?? new Date();
+      // `status = "cooldown"` must never persist without a deadline:
+      // `sweepExpiredCooldowns` only selects rows whose `cooldownUntil` has
+      // elapsed, so a null deadline parks the account out of rotation forever
+      // while it still reads `cooldown`. An explicit deadline wins; an omitted
+      // one keeps the row's existing deadline; a missing deadline gets the
+      // bounded rate-limit fallback so the verdict always self-heals. Every
+      // other status keeps the old tri-state: `undefined` leaves the column
+      // untouched, `null` clears it (a terminal disable), a Date stamps it.
+      const resolvedCooldownUntil =
+        verdict.status === "cooldown"
+          ? ((verdict.cooldownUntil === undefined
+              ? row.cooldownUntil
+              : verdict.cooldownUntil) ??
+            new Date(now.getTime() + resolveAccountRateLimitCooldownMs()))
+          : verdict.cooldownUntil;
       await tx
         .update(providerAccounts)
         .set({
@@ -719,9 +820,9 @@ export async function applyAccountVerdict(
           lastError: (verdict.reason ?? "Account failed").slice(0, 500),
           lastErrorCategory: verdict.category ?? "check_failed",
           lastErrorAt: now,
-          ...(verdict.cooldownUntil === undefined
+          ...(resolvedCooldownUntil === undefined
             ? {}
-            : { cooldownUntil: verdict.cooldownUntil }),
+            : { cooldownUntil: resolvedCooldownUntil }),
         })
         .where(eq(providerAccounts.id, verdict.accountId));
       await writeHealthEvent(tx, {
