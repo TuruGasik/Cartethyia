@@ -8,7 +8,114 @@ current baseline; an existing one applies the numbered files that followed it.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/).
 
-## [UNRELEASED]  · Codename Arc-en-Ciel
+## [3.9.0] - 2026-11-21
+
+### Fixed
+
+- **Antigravity OAuth now requests the full native scope set.** The login flow
+  asked for five Google scopes but omitted `https://www.googleapis.com/auth/
+  aicode`, which gates the Cloud Code Assist inference surface. A grant without
+  it still reads the model list and quota summary, so the account looked healthy
+  while `streamGenerateContent` refused every call with 429/403 — the account
+  appeared active but could not be invoked. The six-scope set now matches the
+  desktop client on the same OAuth client id. Accounts already logged in with
+  the old scope set must re-authenticate to pick up the new grant.
+- **Rate limits that state a bare `retry_after` now carry a real cooldown.**
+  Hermes's fair-share 429 body uses `retry_after: 422` (seconds) rather than
+  `retry_after_seconds`. The unrecognized spelling read the window as unknown,
+  so the no-time skip left the account `ACTIVE` with a "Rate limited" pill and
+  no deadline while every request was still refused. The bare spelling is now
+  parsed as seconds and the account cools for the provider's own window.
+
+### Tests
+
+- Added regressions for the six-scope OAuth set and the bare `retry_after`
+  window.
+
+### Local integration
+
+- Integrate upstream `815d49c1` while retaining the local Commandcode usage,
+  UUID-thread and transport-limit behavior, ZCode identity/prompt pairing and
+  compact quota labels, and explicit optional PgBouncer Compose overlay.
+
+## [3.8.9] - 2026-11-21
+
+### Fixed
+
+- **Antigravity free-tier marking now follows the live roster instead of the
+  account's plan label.** Only the 14 model ids the probed free-tier account
+  actually published stay in Free Limited; the rest of the static roster
+  (Argon/Carbon/Hydrogen/Neon tiers, Claude 5.5, and other undiscovered rows)
+  keeps its normal cost and no free marker. Live discovery applies the same
+  allowlist, so a discovered row that was not published on the free plan is no
+  longer priced at zero.
+- **`gemini-3-pro-image` removed from the Antigravity catalog.** The upstream
+  does not serve this id; it appeared in the roster but could not be used.
+
+## [3.8.8] - 2026-11-21
+
+### Fixed
+
+- **Quota refresh no longer parks healthy accounts over a slow or shared
+  fetch budget.** The quota wrappers overwrote each collector's own per-fetch
+  deadline with one outer signal, and callers capped a whole multi-surface read
+  at a single fetch's 15-second budget — Antigravity reads up to five surfaces,
+  so a healthy account was stamped `quota_fetch_failed` with "quota surfaces
+  did not answer". The wrappers now compose both deadlines, the total refresh
+  budget is 60 seconds as a safety net, and bulk refresh gives every account a
+  fresh deadline instead of one shared signal that expired while the batch
+  drained.
+- **Clixad streaming: `max` reasoning effort no longer bursts the whole answer
+  in one frame.** Live probes showed `deepseek-v4.1-flash` answers a `max` turn
+  with a single empty SSE frame (billed tokens, no deltas) while `high` and
+  `xhigh` stream normally. The catalog now advertises `xhigh` as its top tier
+  and dispatch clamps `max` to `xhigh` for that provider/model pair only.
+- **Antigravity catalog matches the live roster.** The whole catalog is marked
+  free-tier, `gemini-4-hydrogen-sonar` is registered at its live-measured
+  1,048,576-in / 65,536-out limits, and the six Claude 5.5 effort deployments
+  plus `tab_jump_flash_lite_preview` carry their live wire ids and output caps —
+  bare Claude 5.5 ids previously 404'd upstream.
+
+### Tests
+
+- Added quota-signal composition, Clixad effort clamp, and Antigravity wire
+  profile regressions; removed a DNS dependency from the validated-fetch seam
+  test so the full suite is deterministic offline.
+
+## [2.8.7] - 2026-11-21
+
+### Fixed
+
+- **Antigravity: an empty quota read is a reported error, not a silent
+  success.** When both quota surfaces refused or throttled the read (a burst
+  of concurrent accounts on one datacenter egress does exactly this), the
+  collector still answered `error: null` with zero windows — the sweep stamped
+  the row healthy, the operator saw no quota pill at all, and nothing ever
+  retried. An empty read now reports an error so the sweep retries and the
+  account's real state is visible.
+
+> Also carries the 2.8.6 fix, which never reached npm: **Kiro quota reads
+> leave through the account's own egress** (the per-account pool rotation the
+> check-in leg already used), fixing the `quota_fetch_failed` parks that came
+> from an egress mismatch rather than a rejected credential.
+
+## [2.8.6] - 2026-11-21
+
+### Fixed
+
+- **Kiro quota reads leave through the account's own egress.** Live probes
+  with a failing account's exported grant answered 200 from one network and
+  401/403 from the VPS — the credential and the request shape were fine, the
+  egress is what AWS refuses. The usage surface must leave through the same
+  egress family the account's other traffic uses, but the sweep and the
+  console Test button fetched direct from the host IP while the check-in leg
+  already rode the per-account pool rotation. The quota legs (sweep, tenant
+  and global refresh, bulk refresh, background fill) now resolve the same
+  per-account pooled fetch the check-in leg uses and bind the refresh budget
+  onto it; direct egress stays the fallback when no pool exists or the
+  resolution fails, so hosts without the binding factory are unchanged.
+
+## [2.8.5] - 2026-11-21 · Codename Arc-en-Ciel
 
 ### Notes
 
@@ -23,8 +130,43 @@ UUID conversation threads and the transport ceiling; ZCode billing/generation
 identity pairing and compact quota labels; and the explicit optional PgBouncer
 Compose overlay. Existing deployment secrets, ports and volumes are unchanged.
 
+### Fixed
+
+- **Kiro dispatch and usage reads move to the official 1.4.x new-service
+  identity.** Two surfaces still carried the 1.4.62-era hybrid shape and the
+  upstream has been retiring it — first observed as the quota sweep and the
+  account Test button failing with `quota_fetch_failed` ("Kiro rejected the
+  stored credential for usage") on the retired `GET /Get-Usage-Limits` route.
+  Measured against the official IDE 1.4.178 wire (2026-11-15):
+  - **Usage** — `GET management/getUsageLimits?origin=AI_EDITOR&
+    resourceType=AGENTIC_REQUEST[&profileArn=…]` (no `isEmailRequired`,
+    `amz-sdk-request: attempt=1; max=3`), keeping the profileArn query
+    discipline (account-own ARN, or the sign-in family's vendor default) and
+    the frozen machine-id identity shared with dispatch.
+  - **Conversation** — plain `application/json` framing on the REST path with
+    no `x-amz-target` and no `Accept`; the `api/kiroruntime#1.0.0` User-Agent
+    carries the device marker as
+    `KiroIDE-<ide>-<machine>-KAS/0.66.102-hotfix.1 acp-client/kiro-ide` (plus
+    `x-amzn-kiro-attempt: 1;max=3`), replacing the old awsJson
+    `codewhispererstreaming` framing, the separate machine-id header, and the
+    `x-amzn-kiro-profile-arn` header. The subscription profile keeps riding in
+    the request body (`payload.profileArn`) — the profile-arn header is the
+    web-search surface's shape. TokenType labelling is unchanged
+    (API_KEY / EXTERNAL_IDP / SSO_OIDC; social sends none).
+
 ### Added
 
+- **Kiro gains native web search.** `/v1/search` on Kiro now routes to the
+  upstream's MCP surface (`POST runtime/mcp`, JSON-RPC `tools/call` on
+  `web_search`) — the server-side search tool the official IDE uses. The wire
+  follows the measured new-service identity with its own header shapes: the
+  subscription profile rides in the `x-amzn-kiro-profile-arn` header (the one
+  surface that carries it there), without the conversation-only opt-out and
+  agent-mode headers. The results JSON is embedded in `result.content[0].text`
+  and is normalized into the unified search envelope (title, URL, snippet,
+  epoch-millis page age → ISO timestamp), capped by the caller's `max_results`.
+  A `websearch` service-kind row (`kiro/auto`) joins the catalog so the route
+  can address it.
 - **Antigravity catalog refreshed to the Antigravity CLI (agy 1.5.12) roster.**
   `gemini-4-neon` joins the catalog (1,048,576 context / 262,144 output; sessions
   fall back to it when an account no longer offers Carbon), Carbon and Hydrogen
