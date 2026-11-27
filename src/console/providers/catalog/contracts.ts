@@ -116,6 +116,8 @@ export interface DiscoverModelCandidate {
   readonly outputLimit: number | null;
   readonly modalities: { readonly input: readonly string[]; readonly output: readonly string[] };
   readonly reasoning: boolean;
+  readonly reasoningEfforts?: readonly string[];
+  readonly minimumPlan?: string;
   readonly toolCall: boolean;
   readonly freeTier?: boolean;
   readonly proOnly?: boolean;

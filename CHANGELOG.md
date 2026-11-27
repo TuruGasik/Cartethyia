@@ -8,6 +8,14 @@ current baseline; an existing one applies the numbered files that followed it.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Changed
+
+- Commandcode **Add Model** now shows the provider's minimum plan, advertised
+  reasoning efforts, and image input support when known. Discovery keeps the
+  Provider API roster and wire selection, and generation remains unchanged.
+
 ## [3.9.1] - 2026-11-25
 
 ### Changed

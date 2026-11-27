@@ -85,6 +85,8 @@ export interface ModelDefinition {
   readonly reasoning: boolean;
   /** Explicitly supported reasoning effort scale (e.g. `["minimal", "low", "medium", "high", "xhigh"]`). */
   readonly reasoningEfforts?: readonly string[];
+  /** Upstream catalog plan label for discovery display, not an account entitlement verdict. */
+  readonly minimumPlan?: string;
   /**
    * Optional thinking/effort override for this row. When present, the ladder
    * resolver prefers these efforts and transport mode over the rule table.
@@ -216,6 +218,7 @@ export interface ModelHelperRow {
   readonly output?: readonly ModelDefinition["modalities"]["output"][number][];
   /** Explicitly supported reasoning effort scale. */
   readonly reasoningEfforts?: readonly string[];
+  readonly minimumPlan?: ModelDefinition["minimumPlan"];
   /** Optional thinking/effort override; see `ModelDefinition.thinking`. */
   readonly thinking?: ModelDefinition["thinking"];
   readonly toolCall?: boolean;
@@ -337,6 +340,7 @@ export function defineModel(row: ModelHelperRow): ModelDefinition {
     },
     reasoning: row.reasoning ?? false,
     ...(row.reasoningEfforts !== undefined ? { reasoningEfforts: row.reasoningEfforts } : {}),
+    ...(row.minimumPlan === undefined ? {} : { minimumPlan: row.minimumPlan }),
     ...(row.thinking === undefined ? {} : { thinking: row.thinking }),
     toolCall: row.toolCall ?? true,
     cost,

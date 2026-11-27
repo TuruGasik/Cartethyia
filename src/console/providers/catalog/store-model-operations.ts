@@ -476,6 +476,7 @@ export async function listDiscoveryCandidates(
       outputLimit: definition.outputLimit,
       modalities: definition.modalities,
       reasoning: definition.reasoning,
+      ...pickDefined({ reasoningEfforts: definition.reasoningEfforts, minimumPlan: definition.minimumPlan }),
       toolCall: definition.toolCall,
       ...pickDefined({ freeTier: definition.freeTier }),
       ...pickDefined({ proOnly: definition.proOnly }),

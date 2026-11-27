@@ -9,6 +9,7 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { createElement } from "react";
+import type { DiscoverModelCandidate } from "../../src/data/contracts";
 import {
   AddModelModal,
   filterDiscoveredModels,
@@ -44,7 +45,14 @@ function candidate(modelId: string, alreadyRegistered = false) {
   };
 }
 
-function stubApi(options: { readonly discoverFails?: boolean; readonly supported?: boolean } = {}) {
+interface DiscoveryOptions {
+  readonly discoverFails?: boolean;
+  readonly supported?: boolean;
+  readonly providerId?: string;
+  readonly candidates?: readonly DiscoverModelCandidate[];
+}
+
+function stubApi(options: DiscoveryOptions = {}) {
   const calls: Call[] = [];
   globalThis.fetch = Object.assign(
     async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -62,9 +70,9 @@ function stubApi(options: { readonly discoverFails?: boolean; readonly supported
         }
         return Response.json({
           supported: options.supported ?? true,
-          candidates: [
+          candidates: options.candidates ?? [
             candidate("alpha-model"),
-            candidate("beta-model"),
+            { ...candidate("beta-model"), modalities: { input: ["text", "image"], output: ["text"] } },
             candidate("already-here", true),
           ],
           accountLabel: "Main OAuth",
@@ -87,13 +95,13 @@ function button(text: string): HTMLElement | null {
 }
 
 async function renderModal(
-  options: { readonly discoverFails?: boolean; readonly supported?: boolean } = {},
+  options: DiscoveryOptions = {},
   provider?: { readonly supportsModelDiscovery?: boolean },
 ) {
   const calls = stubApi(options);
   const view = await mount(
     createElement(AddModelModal, {
-      providerId: "demo",
+      providerId: options.providerId ?? "demo",
       provider,
       onClose: () => undefined,
     }),
@@ -112,6 +120,7 @@ describe("AddModelModal provider mode", () => {
       expect(body).toContain("Using account Main OAuth");
       expect(body).toContain("alpha-model");
       expect(body).toContain("beta-model");
+      expect(body).not.toContain("Image input");
       // An already-registered row stays visible but cannot be picked.
       const registered = view.find('input[aria-label="Select already-here"]') as HTMLInputElement | null;
       expect(registered).not.toBeNull();
@@ -119,6 +128,37 @@ describe("AddModelModal provider mode", () => {
       expect(body).toContain("Registered");
       // The manual form is not the default.
       expect(view.find("#add-model-wire-family")).toBeNull();
+    } finally {
+      view.unmount();
+    }
+  });
+
+  test("shows advertised Commandcode metadata without guessing missing capabilities", async () => {
+    const { view } = await renderModal({
+      providerId: "commandcode",
+      candidates: [
+        {
+          ...candidate("alpha-model"),
+          minimumPlan: "Go",
+          reasoning: true,
+          reasoningEfforts: ["low", "high"],
+          modalities: { input: ["text", "image"], output: ["text"] },
+        },
+        { ...candidate("beta-model"), reasoning: true },
+      ],
+    });
+    try {
+      const imageRow = view.find('input[aria-label="Select alpha-model"]')?.closest("label")?.textContent ?? "";
+      expect(imageRow).toContain("Min plan: Go");
+      expect(imageRow).toContain("Reasoning: low, high");
+      expect(imageRow).toContain("Image input");
+
+      const unannotatedRow = view.find('input[aria-label="Select beta-model"]')?.closest("label")?.textContent ?? "";
+      expect(unannotatedRow).toContain("beta-model");
+      expect(unannotatedRow).not.toContain("Min plan");
+      expect(unannotatedRow).not.toContain("Reasoning");
+      expect(unannotatedRow).not.toContain("Image input");
+      expect(unannotatedRow).not.toContain("Text only");
     } finally {
       view.unmount();
     }

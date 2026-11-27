@@ -64,6 +64,50 @@ describe("commandCodeWireFor", () => {
 });
 
 describe("commandcode discovery", () => {
+  test("supplements only public rows with client metadata and keeps their wire", async () => {
+    const discovered = await discoverCommandCodeModels({
+      baseUrl: "https://api.commandcode.ai/provider/v1/",
+      credential: "account-key",
+      fetcher: (async (url: string, init: RequestInit) => {
+        if (new URL(url).searchParams.get("view") === "client") {
+          expect(new Headers(init.headers).has("authorization")).toBe(false);
+          return Response.json({ data: [
+            { id: "text-only", inputModalities: ["text"], reasoningEfforts: ["off", "high", "high", "invalid", 7], minimumPlan: "individual-goat", maxOutputTokens: 8192 },
+            { id: "vision", inputModalities: ["text", "image"], minimumPlan: "constructor", maxOutputTokens: -1 },
+            { id: "client-only", inputModalities: ["image"], minimumPlan: "individual-go" },
+          ] });
+        }
+        return Response.json({ data: [
+          { id: "text-only", supported_endpoints: ["/responses"], context_length: 32768 },
+          { id: "vision", context_length: 16384 },
+        ] });
+      }) as unknown as typeof fetch,
+    });
+    expect(discovered?.map((model) => model.modelId)).toEqual(["text-only", "vision"]);
+    expect(discovered?.[0]).toMatchObject({
+      wireFamily: "responses",
+      endpointPath: COMMANDCODE_GENERATE_PATH,
+      minimumPlan: "GOAT",
+      outputLimit: 8192,
+      reasoningEfforts: ["off", "high"],
+      modalities: { input: ["text"], output: ["text"] },
+    });
+    expect(discovered?.[1]?.modalities.input).toEqual(["text", "image"]);
+    expect(discovered?.[1]?.minimumPlan).toBeUndefined();
+  });
+
+  test("catalog remains usable without the supplementary client view", async () => {
+    const discovered = await discoverCommandCodeModels({
+      baseUrl: "https://api.commandcode.ai/provider/v1",
+      credential: "token",
+      fetcher: (async (url: string) => new URL(url).search
+        ? new Response(null, { status: 503 })
+        : Response.json({ data: [{ id: "public-model", supported_endpoints: ["/responses"] }] })) as unknown as typeof fetch,
+    });
+    expect(discovered?.[0]).toMatchObject({ modelId: "public-model", wireFamily: "responses", modalities: { input: ["text"] } });
+    expect(discovered?.[0]?.minimumPlan).toBeUndefined();
+  });
+
   test("metadata preserves smaller output limits and bounds larger model budgets", async () => {
     const discovered = await discoverCommandCodeModels({
       baseUrl: "https://api.commandcode.ai/provider/v1",

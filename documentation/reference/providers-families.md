@@ -53,6 +53,14 @@ is not rewritten.
 The `/alpha/generate` transport caps requested output and bundled/discovered
 model output limits at 200,000 tokens. Smaller limits and upstream context
 windows remain unchanged; discovery retains the provider's wire family.
+The **Add Model** picker enriches Provider API rows by exact ID with the
+public `/provider/v1/models?view=client` feed. It shows the advertised minimum
+plan, reasoning efforts and image input when supplied. The Provider API list
+still owns the roster and wire; client-only aliases are not imported. If the
+client view is unavailable, models remain discoverable without those hints.
+Plan and effort hints are preview-only, not account eligibility or routing
+rules. Newly added models retain the discovered image capability and output
+limit; existing built-in rows are not rewritten by discovery.
 Conversation session headers retain the caller's identity. The envelope uses
 that identity directly when it is a valid UUID, otherwise a stable UUID-shaped
 hash; requests without a conversation receive a fresh UUID thread.

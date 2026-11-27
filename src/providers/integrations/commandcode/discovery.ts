@@ -5,6 +5,8 @@
  * `context_length` and `supported_endpoints` — so this reads what the provider
  * actually serves rather than a hand-copied snapshot, which would carry no
  * limits and one wire for every id.
+ * The public client view supplements those same rows with plan and capability
+ * metadata; it is not a second roster and is never used to grant access.
  *
  * Two facts a hand-copied id list cannot express, and both change what is
  * routable:
@@ -38,6 +40,40 @@ export const COMMANDCODE_MODELS_PATH = "/models" as const;
 const RESPONSES_ENDPOINT = "/responses" as const;
 
 const MAX_CONTEXT = 1_000_000_000;
+
+const MINIMUM_PLANS: Readonly<Record<string, string>> = {
+  "individual-go": "Go",
+  "individual-goat": "GOAT",
+  "individual-pro": "Pro",
+  "individual-max": "Max",
+  "individual-provider": "Provider API",
+};
+
+const REASONING_EFFORTS: Readonly<Record<string, true>> = {
+  off: true, low: true, medium: true, high: true, xhigh: true, max: true,
+};
+
+async function readClientMetadata(
+  fetcher: typeof fetch,
+  url: string,
+  signal: AbortSignal,
+): Promise<ReadonlyMap<string, Record<string, unknown>>> {
+  const byId = new Map<string, Record<string, unknown>>();
+  try {
+    const response = await fetcher(`${url}?view=client`, { signal });
+    if (!response.ok) return byId;
+    const body: unknown = await response.json();
+    if (!isRecord(body) || !Array.isArray(body["data"])) return byId;
+    for (const row of body["data"]) {
+      if (!isRecord(row)) continue;
+      const id = sanitizeUpstreamLabel(row["id"]);
+      if (id !== undefined) byId.set(id, row);
+    }
+  } catch {
+    // Supplementary metadata must not take the routable roster down.
+  }
+  return byId;
+}
 
 /**
  * The wire a model is served on.
@@ -74,11 +110,14 @@ export const discoverCommandCodeModels: ProviderModelDiscovery = async (
   const fetcher = input.fetcher ?? fetch;
   const signal = AbortSignal.timeout(10_000);
   try {
-    const base = input.baseUrl.replace(/\/+$/, "");
-    const response = await fetcher(`${base}${COMMANDCODE_MODELS_PATH}`, {
-      headers: { accept: "application/json", authorization: `Bearer ${input.credential}` },
-      signal,
-    });
+    const url = `${input.baseUrl.replace(/\/+$/, "")}${COMMANDCODE_MODELS_PATH}`;
+    const [response, clientMetadata] = await Promise.all([
+      fetcher(url, {
+        headers: { accept: "application/json", authorization: `Bearer ${input.credential}` },
+        signal,
+      }),
+      readClientMetadata(fetcher, url, signal),
+    ]);
     if (!response.ok) return null;
     const body: unknown = await response.json();
     if (!isRecord(body)) return null;
@@ -93,6 +132,17 @@ export const discoverCommandCodeModels: ProviderModelDiscovery = async (
         id,
         endpointList(row["supported_endpoints"]),
       );
+      const metadata = clientMetadata.get(id);
+      const modalities = metadata?.["inputModalities"];
+      const rawEfforts = metadata?.["reasoningEfforts"];
+      const reasoningEfforts = Array.isArray(rawEfforts)
+        ? [...new Set(rawEfforts.filter((value): value is string => typeof value === "string" && Object.hasOwn(REASONING_EFFORTS, value)))]
+        : [];
+      const rawPlan = metadata?.["minimumPlan"];
+      const minimumPlan = typeof rawPlan === "string" && Object.hasOwn(MINIMUM_PLANS, rawPlan)
+        ? MINIMUM_PLANS[rawPlan]
+        : undefined;
+      const outputLimit = boundedUpstreamNumber(metadata?.["maxOutputTokens"], { min: 1, max: MAX_CONTEXT });
       byId.set(
         id,
         defineCommandCodeModel({
@@ -105,7 +155,10 @@ export const discoverCommandCodeModels: ProviderModelDiscovery = async (
           ctx: contextLimit ?? null,
           reasoning: true,
           toolCall: true,
-          vision: true,
+          vision: Array.isArray(modalities) && modalities.includes("image"),
+          ...(outputLimit !== undefined && Number.isInteger(outputLimit) ? { out: outputLimit } : {}),
+          ...(reasoningEfforts.length === 0 ? {} : { reasoningEfforts }),
+          ...(minimumPlan === undefined ? {} : { minimumPlan }),
         }),
       );
     }

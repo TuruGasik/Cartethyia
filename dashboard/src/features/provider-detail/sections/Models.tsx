@@ -786,6 +786,15 @@ function ProviderAddModelPanel({
                           {formatModelTokens(item.outputLimit)}
                         </span>
                       </span>
+                      {item.minimumPlan ? (
+                        <span className="text-text-secondary">Min plan: {item.minimumPlan}</span>
+                      ) : null}
+                      {item.reasoningEfforts?.length ? (
+                        <span className="wrap-anywhere text-text-secondary">Reasoning: {item.reasoningEfforts.join(", ")}</span>
+                      ) : null}
+                      {providerId === "commandcode" && item.modalities.input.includes("image") ? (
+                        <span className="text-text-secondary">Image input</span>
+                      ) : null}
                     </div>
                   </label>
                 );
