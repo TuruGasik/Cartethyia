@@ -15,8 +15,9 @@
 import { globalOrOwnedBy } from "../../../persistence/tenant-scope";
 import { and, eq, isNull, or } from "drizzle-orm";
 import type { CartethyiaDatabase } from "../../../persistence/db-handle";
-import { modelAliases, modelCombos, models, providerAccounts, providers } from "../../../persistence/schema";
+import { modelAliases, modelCombos, models, providers } from "../../../persistence/schema";
 import { isModelAllowed, type ApiKeyAuthorizationSnapshot } from "../../../security/api-key-auth";
+import { readPublicModelAccess } from "../../../providers/discovery/model-exclusions";
 import { modelsDevCatalog } from "../../../providers/discovery/models-dev-catalog";
 import { FALLBACK_CONTEXT_LIMIT, FALLBACK_OUTPUT_LIMIT } from "../../../providers/provider-model-definition";
 import {
@@ -64,9 +65,10 @@ export class PublicModelCatalogStore {
     tenantId: string,
     names: readonly string[],
   ): Promise<Map<string, ModelMetadata>> {
-    const [aliasRows, comboRows] = await Promise.all([
+    const [aliasRows, comboRows, { hidden }] = await Promise.all([
       this.db.select().from(modelAliases).where(eq(modelAliases.tenantId, tenantId)),
       this.db.select().from(modelCombos).where(eq(modelCombos.tenantId, tenantId)),
+      readPublicModelAccess(this.db, tenantId),
     ]);
     const aliases = new Map(aliasRows.map((row) => [row.alias, row.targetModel]));
     const combos = new Map(
@@ -76,7 +78,7 @@ export class PublicModelCatalogStore {
       ]),
     );
     const targetIds = names.flatMap((name) => resolveTargetIds(name, aliases, combos));
-    const targetMeta = await this.modelMetadataById(tenantId, targetIds);
+    const targetMeta = await this.modelMetadataById(tenantId, targetIds, hidden);
     const result = new Map<string, ModelMetadata>();
     for (const name of names) {
       result.set(name, advertisedMetadata(resolveTargetIds(name, aliases, combos), targetMeta));
@@ -158,6 +160,7 @@ export class PublicModelCatalogStore {
         toolCall: models.toolCall,
         cost: models.cost,
         providerRequiresAccount: providers.requiresAccount,
+        source: models.source,
       })
       .from(models)
       .innerJoin(providers, eq(models.providerId, providers.id))
@@ -166,13 +169,10 @@ export class PublicModelCatalogStore {
     // A model is exposed only when its provider has an active account for this
     // tenant. This matches the console model picker, so an API key never
     // advertises a provider the operator has not configured.
-    const activeProviderIds = new Set<string>();
-    if (tenantId !== null) {
-      const activeAccounts = await this.db
-        .select({ providerId: providerAccounts.providerId })
-        .from(providerAccounts)
-        .where(and(eq(providerAccounts.tenantId, tenantId), eq(providerAccounts.status, "active")));
-      for (const row of activeAccounts) activeProviderIds.add(row.providerId);
+    const { configured, hidden } = await readPublicModelAccess(this.db, tenantId);
+    // An operator may have added a manual route since the last discovery.
+    for (const row of rows) {
+      if (row.source === "manual") hidden.delete(`${row.providerId}/${row.modelId}`);
     }
 
     // Alias and combo rows are loaded up front because they change what a bare
@@ -210,15 +210,21 @@ export class PublicModelCatalogStore {
     // across a single listing.
     const now = Math.floor(Date.now() / 1000);
     const modelEntries: AllowedModelEntry[] = [];
+    const availableTargets = new Set<string>();
     for (const row of rows) {
       // A provider is listed only when the tenant has an active account for
       // it - the same rule the console model picker applies. A no-auth
       // provider with nothing configured is not "set", so it stays hidden
       // until the operator adds an account.
       const listed =
-        tenantId === null ? row.providerRequiresAccount === false : activeProviderIds.has(row.providerId);
+        tenantId === null ? row.providerRequiresAccount === false : configured.has(row.providerId);
       if (!listed) continue;
       const qualified = `${row.providerId}/${row.modelId}`;
+      if (hidden.has(qualified)) continue;
+      // Track routable targets before filtering on key permissions. A key
+      // can grant a combo without listing any of its concrete members.
+      availableTargets.add(qualified);
+      if (!row.modelId.includes("/")) availableTargets.add(row.modelId);
       // The prefix test is deliberately gone from this path: `(prefixMatch ||
       // isAllowed)` followed by `isAllowed` reduces to `isAllowed` alone - the
       // prefix disjunct could never change the outcome, only cost a second full
@@ -259,42 +265,28 @@ export class PublicModelCatalogStore {
           comboMembers.set(combo.name, combo.members.filter((m): m is string => typeof m === "string"));
         }
       }
-      // Walk alias  combo  member so a target that is a pool name resolves
-      // to the catalog rows that describe it; otherwise its limits would be
-      // invented defaults rather than what the route can actually serve.
-      const targetIds = [
-        ...aliasRows.map((a) => resolveTargetIds(a.targetModel, aliasTargets, comboMembers)),
-        ...comboRows.flatMap((c) => resolveTargetIds(c.name, aliasTargets, comboMembers)),
-      ].flat();
-      const targetMeta = await this.modelMetadataById(tenantId, targetIds);
-
-
-      for (const a of aliasRows) {
-        // `!A && !B` followed by `!B` - the second subsumes the first, so the
-        // prefix test never changed the outcome. Collapsed to the real gate.
-        if (!isModelAllowed(snapshot, a.alias)) continue;
-        const target = advertisedMetadata(resolveTargetIds(a.targetModel, aliasTargets, comboMembers), targetMeta);
-        const capabilities = normalizeModalities(target.modalities);
-        modelEntries.push({
-          id: a.alias,
-          object: "model" as const,
-          created: now,
-          owned_by: "cartethyia",
-          context_length: target.contextLimit ?? DEFAULT_CONTEXT_LIMIT,
-          max_completion_tokens: target.outputLimit ?? DEFAULT_OUTPUT_LIMIT,
-          ...(capabilities ? { capabilities } : {}),
-          ...(target.reasoning ? { reasoning: true } : {}),
-          ...(target.toolCall ? { tool_call: true } : {}),
-          ...(target.cost != null ? { cost: target.cost } : {}),
-        });
+      // A bare target may still resolve through a different provider. Keep
+      // passthrough aliases intact unless discovery confirmed an absence.
+      for (const id of [...hidden]) {
+        const bare = id.slice(id.indexOf("/") + 1);
+        if (!bare.includes("/") && !availableTargets.has(bare)) hidden.add(bare);
       }
+      const targets = new Map<string, readonly string[]>();
+      for (const name of [...aliasTargets.keys(), ...comboMembers.keys()]) {
+        const ids = resolveTargetIds(name, aliasTargets, comboMembers);
+        const members = ids.some((id) => hidden.has(id))
+          ? ids.filter((id) => availableTargets.has(id))
+          : ids;
+        if (members.length > 0) targets.set(name, members);
+      }
+      const targetMeta = await this.modelMetadataById(tenantId, [...targets.values()].flat(), hidden);
 
-      for (const c of comboRows) {
-        if (!isModelAllowed(snapshot, c.name)) continue;
-        const target = advertisedMetadata(resolveTargetIds(c.name, aliasTargets, comboMembers), targetMeta);
+      for (const [name, ids] of targets) {
+        if (!isModelAllowed(snapshot, name)) continue;
+        const target = advertisedMetadata(ids, targetMeta);
         const capabilities = normalizeModalities(target.modalities);
         modelEntries.push({
-          id: c.name,
+          id: name,
           object: "model" as const,
           created: now,
           owned_by: "cartethyia",
@@ -318,6 +310,7 @@ export class PublicModelCatalogStore {
   async modelMetadataById(
     tenantId: string,
     ids: readonly string[],
+    exclusions?: ReadonlySet<string>,
   ): Promise<Map<string, ModelMetadata>> {
     const qualified = new Set<string>();
     const bare = new Set<string>();
@@ -330,10 +323,11 @@ export class PublicModelCatalogStore {
     const out = new Map<string, ModelMetadata>();
     if (qualified.size === 0 && bare.size === 0) return out;
     const providerScope = globalOrOwnedBy(providers.tenantId, tenantId);
-    const rows = await this.db
+    const catalog = await this.db
       .select({
         providerId: models.providerId,
         modelId: models.modelId,
+        source: models.source,
         contextLimit: models.contextLimit,
         outputLimit: models.outputLimit,
         modalities: models.modalities,
@@ -359,6 +353,10 @@ export class PublicModelCatalogStore {
           ),
         ),
       );
+    const hidden = exclusions ?? (await readPublicModelAccess(this.db, tenantId)).hidden;
+    const rows = hidden.size
+      ? catalog.filter((row) => row.source === "manual" || !hidden.has(`${row.providerId}/${row.modelId}`))
+      : catalog;
     for (const row of rows) {
       const filed =
         row.contextLimit !== null ||
@@ -424,52 +422,8 @@ export class PublicModelCatalogStore {
     snapshot: ApiKeyAuthorizationSnapshot,
     modelPrefix?: string,
   ): Promise<AllowedModelEntry | undefined> {
-    if (targetId.includes("/")) {
-      const slashIndex = targetId.indexOf("/");
-      const targetProvider = targetId.slice(0, slashIndex);
-      const targetModel = targetId.slice(slashIndex + 1);
-      const rows = await this.db
-        .select({
-          providerId: models.providerId,
-          modelId: models.modelId,
-          contextLimit: models.contextLimit,
-          outputLimit: models.outputLimit,
-          modalities: models.modalities,
-          reasoning: models.reasoning,
-          toolCall: models.toolCall,
-          cost: models.cost,
-        })
-        .from(models)
-        .innerJoin(providers, eq(models.providerId, providers.id))
-        .where(
-          and(
-            eq(models.enabled, true),
-            eq(providers.enabled, true),
-            eq(models.providerId, targetProvider),
-            eq(models.modelId, targetModel),
-          ),
-        )
-        .limit(1);
-      const row = rows[0];
-      // Same reduction as the listing path: `(prefix || allowed) && allowed`
-      // is just `allowed`, and the prefix disjunct cost a redundant call.
-      if (row && isModelAllowed(snapshot, row.modelId, row.providerId)) {
-        const capabilities = normalizeModalities(row.modalities);
-        return {
-          id: `${row.providerId}/${row.modelId}`,
-          object: "model" as const,
-          created: Math.floor(Date.now() / 1000),
-          owned_by: row.providerId,
-          ...(row.contextLimit != null ? { context_length: row.contextLimit } : {}),
-          ...(row.outputLimit != null ? { max_completion_tokens: row.outputLimit } : {}),
-          ...(capabilities ? { capabilities } : {}),
-          ...(row.reasoning ? { reasoning: true } : {}),
-          ...(row.toolCall ? { tool_call: true } : {}),
-          ...(row.cost != null ? { cost: row.cost } : {}),
-        };
-      }
-      return undefined;
-    }
+    // Detail and list must agree on account-scoped availability, even for
+    // qualified or nested provider/model IDs.
     const data = await this.listPublicModels(tenantId, snapshot, modelPrefix);
     return data.find((m) => m.id === targetId);
   }

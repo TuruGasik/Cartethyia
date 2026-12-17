@@ -167,7 +167,19 @@ export interface ModelCatalogResponse {
   route: string;
   provider: string;
 }
+export interface ModelDiscoverySummary {
+  checkedAt: string;
+  active: number;
+  missing: number;
+  suspended: number;
+  retired: number;
+  firstSeenRecently: boolean;
+  metadataChanged: boolean;
+  affectedCombos: string[];
+}
+
 export interface ModelCatalogEntry {
+  discovery?: ModelDiscoverySummary;
   modelId: string;
   route: string;
   provider: string;

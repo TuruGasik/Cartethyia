@@ -26,7 +26,7 @@ export interface ProbeOutboundBinding {
 }
 
 export type ProbeOutboundResolver = (
-  tenantId: string,
+  tenantId: string | null,
   providerId?: string,
 ) => Promise<ValidatedOutboundFetch | ProbeOutboundBinding> | ValidatedOutboundFetch | ProbeOutboundBinding;
 

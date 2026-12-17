@@ -44,6 +44,7 @@ import { toast } from "../../lib/toast";
 import type { ProbeModelRequest, ProviderAccountResponse, ProviderResponse } from "../../data/contracts";
 import { providerCanConfigureUserAgent } from "../../lib/provider-user-agent";
 import { RoutingStrategyCard } from "./sections/RoutingStrategyCard";
+import { CatalogMonitor } from "./sections/CatalogMonitor";
 import { InferhubMarket } from "./sections/InferhubMarket";
 import { UsageFloorControl } from "./sections/UsageFloorControl";
 import { CredentialNotice } from "./sections/CredentialNotice";
@@ -210,7 +211,10 @@ export default function ProviderDetail(): ReactNode {
   );
 
   const provider = providerQuery.data;
-  const autoModelSyncProvider = id === "opencode" || id === "cline";
+  const autoModelSyncProvider = (id === "opencode" || id === "cline") && provider?.enabled === true &&
+    accountsQuery.data?.some(account => account.status === "active" &&
+      account.lastErrorCategory !== "auth_invalidated" &&
+      (!account.cooldownUntil || Date.parse(account.cooldownUntil) <= Date.now()));
   const serviceKinds = provider === undefined ? ["llm"] : normalizedServiceKinds(provider);
   const supportedServiceKinds: DashboardServiceKind[] = [];
   for (const kind of serviceKinds) {
@@ -796,6 +800,7 @@ export default function ProviderDetail(): ReactNode {
           }
         />
         <CardBody className="flex flex-col gap-8">
+          {provider?.enabled && <CatalogMonitor models={llmModels} />}
           {modelsQuery.isPending ? (
             <LoadingState label="Loading models..." />
           ) : modelsQuery.isError ? (

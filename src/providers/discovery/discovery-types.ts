@@ -17,6 +17,8 @@ export interface DiscoveryInput {
 
 /** Inputs supplied by model-discovery orchestration to a provider capability. */
 interface ModelDiscoveryContext {
+  /** Reconciliation needs a complete roster before counting any missing IDs. */
+  readonly requireComplete?: boolean;
   readonly baseUrl: string;
   readonly credential: string;
   readonly fetcher?: typeof fetch;

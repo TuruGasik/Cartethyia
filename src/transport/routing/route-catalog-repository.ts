@@ -49,11 +49,11 @@ function hardCooldownCategory(category: string | null): boolean {
 
 
 
-/** Snapshot load result from the 13-table catalog read. */
+/** Snapshot load result from the catalog read. */
 type RouteCatalogSnapshotResult = Omit<RouteSnapshot, "revision" | "created_at"> & { created_at?: number };
 
 /**
- * Staged state for one snapshot build. The load reads all thirteen row sets
+ * Staged state for one snapshot build. The load reads the row sets
  * first, then compiles every lookup map/table once, then resolves candidates
  * against them through the resolver methods below. Everything here is local to
  * one build; nothing outlives it. Splitting this out of
@@ -411,7 +411,11 @@ class RouteCatalogBuildContext {
       return this.buildPublicCandidates(model, capabilityProfile, providerTenantId);
     }
     const candidates: RoutedCandidate[] = [];
+    const excluded = model.source === "manual"
+      ? undefined
+      : this.rows.modelExclusions.get(`${model.providerId}/${model.modelId}`);
     for (const account of accounts) {
+      if (excluded?.has(account.id)) continue;
       const candidate = this.buildAccountCandidate(model, capabilityProfile, account, providerTenantId);
       if (candidate !== null) candidates.push(candidate);
     }
@@ -690,6 +694,7 @@ class RouteCatalogBuildContext {
       aliases,
       cli_aliases: cliAliases,
       combos,
+      ...(this.rows.modelExclusions.size ? { modelExclusions: this.rows.modelExclusions } : {}),
       ...(routingMap ? { providerRouting: routingMap } : {}),
       ...(this.invokeDisabledTenants.size > 0 ? { invokeDisabledTenants: this.invokeDisabledTenants } : {}),
     };

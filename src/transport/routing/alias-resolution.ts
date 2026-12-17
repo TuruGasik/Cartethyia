@@ -230,10 +230,16 @@ export function resolveMatchingCandidates(
     // synthesized, so bare-model misses and empty providers still 404.
     if (parsedModels.length === 1 && parsedModels[0]!.parsed.providerId !== null) {
       const providerId = parsedModels[0]!.parsed.providerId;
+      // Cloning a sibling must not revive a model discovery has already
+      // suspended for this account, even after its catalog row is removed.
+      const excluded = snapshot.modelExclusions?.get(parsedModels[0]!.id);
       const sibling = [...index.qualified.entries()]
         .filter(([key]) => key.startsWith(`${providerId}/`))
         .flatMap(([, group]) => group)
-        .find((candidate) => candidate.tenant_id == null || candidate.tenant_id === tid);
+        .find((candidate) =>
+          (candidate.tenant_id == null || candidate.tenant_id === tid) &&
+          (candidate.provider_account_id === undefined || !excluded?.has(candidate.provider_account_id)),
+        );
       if (sibling !== undefined) {
         matching = [{
           ...sibling,

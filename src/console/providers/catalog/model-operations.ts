@@ -121,7 +121,8 @@ export function createModelCatalogOperations(config: ProviderCatalogConfig) {
         providerId: string,
       ): Promise<readonly ModelCatalogEntry[]> {
         const a = requireTenantAnyScope(access, MODEL_READ_SCOPES);
-        return config.store.listModels(a.tenantId, providerId);
+        // Combo names in discovery summaries share the combo list's permission.
+        return config.store.listModels(a.tenantId, providerId, a.scopes.includes("dashboard:read"));
       },
     async listFlatModels(access: AccessDecision | undefined): Promise<readonly FlatModelCatalogEntry[]> {
       const a = requireTenantAnyScope(access, MODEL_READ_SCOPES);

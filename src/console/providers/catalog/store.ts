@@ -38,6 +38,7 @@ import type {
   UpdateModelMetadataRequest,
   UpdateProviderAccountRequest,
 } from "./contracts";
+import { discoverySummaries } from "./discovery-summary";
 import { ProviderProbingService, type ProbeOutboundResolver } from "../../../providers/discovery/probing-service";
 import { DEFAULT_ENDPOINT_BY_WIRE_FAMILY } from "./catalog-projections";
 import type { StoreAccountContext, StoreModelContext, StoreOperationsContext, StoreProviderContext } from "./store-contexts";
@@ -196,9 +197,15 @@ export class DrizzleProviderCatalogStore implements ProviderCatalogStore {
   async deleteGlobal(providerId: string): Promise<boolean> {
     return deleteGlobalProvider(this.providerCtx, providerId);
   }
-  async listModels(tenantId: string, providerId: string): Promise<readonly ModelCatalogEntry[]> {
+  async listModels(tenantId: string, providerId: string, includeDiscovery = false): Promise<readonly ModelCatalogEntry[]> {
     const byProvider = await listModelsForTenant(this.modelCtx, tenantId, providerId);
-    return byProvider.get(providerId) ?? [];
+    const entries = byProvider.get(providerId) ?? [];
+    if (!includeDiscovery || !entries.length) return entries;
+    const summaries = await discoverySummaries(this.db, tenantId, providerId);
+    return entries.map(entry => {
+      const discovery = entry.source === "manual" ? undefined : summaries.get(entry.modelId);
+      return discovery ? { ...entry, discovery } : entry;
+    });
   }
 
   /**

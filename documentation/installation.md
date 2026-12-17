@@ -87,6 +87,8 @@ Heavy periodic sweeps can be switched off per task with
 reference live in [configuration](reference/configuration.md); a disabled task
 is logged once at boot and never scheduled. Use this to cut background work on
 a small host — the quota/health sweeps are the ones to consider first.
+To stop [scheduled model discovery](reference/providers-families.md#scheduled-model-discovery),
+include `model-catalog-sync` in the same list.
 
 VPS uses `/etc/systemd/system/cartethyia.service` and the compiled
 `dist/cartethyia`. Regular VPS manages Caddy only when DNS resolves to the

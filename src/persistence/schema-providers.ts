@@ -5,7 +5,7 @@
  */
 import { desc, sql } from "drizzle-orm";
 import {
-  bigint, boolean, check, index, integer, jsonb, pgEnum, pgTable,
+  bigint, boolean, check, index, integer, jsonb, pgEnum, pgTable, primaryKey,
   text, timestamp, unique, uniqueIndex, uuid,
 } from "drizzle-orm/pg-core";
 import type { ProviderQuotaResult } from "../providers/quota/quota-contracts";
@@ -314,6 +314,37 @@ export const providerOauthStates = pgTable("provider_oauth_states", {
   leaseOwner: text("lease_owner"),
   leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
 });
+
+// A provider can publish different catalogs to different accounts. Observations
+// survive model removal and re-seeding, and expire with their owning account.
+export const modelDiscoveryStates = pgTable(
+  "model_discovery_states",
+  {
+    providerId: text("provider_id")
+      .notNull()
+      .references(() => providers.id, { onDelete: "cascade" }),
+    accountId: uuid("account_id")
+      .notNull()
+      .references(() => providerAccounts.id, { onDelete: "cascade" }),
+    modelId: text("model_id").notNull(),
+    status: text("status", { enum: ["active", "missing", "suspended", "retired"] }).notNull(),
+    consecutiveMisses: integer("consecutive_misses").notNull().default(0),
+    // A bundled model can be missing before discovery has ever observed it.
+    firstSeenAt: timestamp("first_seen_at", { withTimezone: true }),
+    lastSeenAt: timestamp("last_seen_at", { withTimezone: true }),
+    firstMissingAt: timestamp("first_missing_at", { withTimezone: true }),
+    lastCheckedAt: timestamp("last_checked_at", { withTimezone: true }).notNull().defaultNow(),
+    metadataFingerprint: text("metadata_fingerprint"),
+    metadataChangedAt: timestamp("metadata_changed_at", { withTimezone: true }),
+    pendingRosterHash: text("pending_roster_hash"),
+  },
+  (table) => [
+    primaryKey({ columns: [table.accountId, table.modelId] }),
+    index("model_discovery_states_provider_idx").on(table.providerId),
+    check("model_discovery_states_status_check", sql`${table.status} IN ('active', 'missing', 'suspended', 'retired')`),
+    check("model_discovery_states_misses_check", sql`${table.consecutiveMisses} >= 0`),
+  ],
+);
 
 // One row per (provider_id, model_id, route), with `endpoint_path`
 // identifying the route — the same model through two providers, or through

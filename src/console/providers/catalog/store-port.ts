@@ -41,7 +41,7 @@ export interface ProviderCatalogStore {
     patch: Partial<ProviderRecord>,
   ): Promise<ProviderRecord | undefined>;
   deleteGlobal(providerId: string): Promise<boolean>;
-  listModels(tenantId: string, providerId: string): Promise<readonly ModelCatalogEntry[]>;
+  listModels(tenantId: string, providerId: string, includeDiscovery?: boolean): Promise<readonly ModelCatalogEntry[]>;
   /**
    * Every model row the tenant can see, grouped by provider id.
    *

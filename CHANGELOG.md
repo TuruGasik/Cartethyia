@@ -10,6 +10,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+
+- Scheduled model discovery checks configured active accounts every 2 hours.
+  Confirmed missing models leave routing for the affected account and recover
+  when they reappear. The provider page shows changes and affected combos.
+  Migration 0050 stores observations on PostgreSQL and SQLite.
+
 ### Changed
 
 - Commandcode **Add Model** now shows the provider's minimum plan, advertised

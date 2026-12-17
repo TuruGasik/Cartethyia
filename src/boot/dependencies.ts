@@ -52,6 +52,10 @@ import { ValidatedNetworkBindingFactory } from "../network/egress/factory";
 import { NetworkPoolSelector } from "../network/pool/selector";
 import { restorePoolProbeVerdicts, restoreProviderCooldownMarkers } from "../network/pool/cooldown-store";
 import { ScheduledTaskRegistry } from "../workers/scheduler";
+import { createModelCatalogSyncTask } from "../workers/model-catalog-sweep";
+import { ProviderProbingService } from "../providers/discovery/probing-service";
+import { createProbeOutboundResolver } from "../console/providers/catalog/probe-binding";
+import { BUILTIN_DEFAULT_ENDPOINTS } from "../protocol/wire-endpoint";
 import { quotaRefreshSweep } from "../workers/quota-refresh-sweep";
 import { registerZcodeGiftClaimTask } from "../workers/zcode-gift-claim";
 import { markProviderApiKeyCredential } from "../console/quota/account-quota-shared";
@@ -434,6 +438,36 @@ export async function buildProductionDeps(): Promise<ProductionDeps> {
     undefined,
     poolAgentResolver,
   );
+  const resolveCatalogBinding = createProbeOutboundResolver({ db, networkBindingFactory, poolSelector });
+  const catalogDiscovery = new ProviderProbingService({
+    db,
+    telemetryBuffer,
+    defaultEndpoints: BUILTIN_DEFAULT_ENDPOINTS,
+    providerRegistry: registry,
+    bundledModelCatalog: bundledCatalogModels,
+    snapshotInvalidator: snapshotService,
+    outboundFetchFor: async (tenantId, providerId) => {
+      const binding = await resolveCatalogBinding(tenantId, providerId);
+      // Some provider-specific discovery clients do not set a deadline.
+      const timeout = AbortSignal.timeout(15_000);
+      return {
+        ...binding,
+        fetch: (input, init) => binding.fetch(input, {
+          ...init,
+          signal: init?.signal ? AbortSignal.any([timeout, init.signal]) : timeout,
+        }),
+      };
+    },
+  });
+  scheduledTasks.register(createModelCatalogSyncTask({
+    db,
+    registry,
+    reconcile: async (tenantId, providerId, accountId) => {
+      await resolveBundledCatalog();
+      return catalogDiscovery.reconcileModels(tenantId, providerId, accountId);
+    },
+  }));
+
   // The account-inflight reader the console queries. It lives after the deps
   // it closes over (telemetry buffer, binding factory), so the closure never
   // touches a TDZ binding; it also reuses one catalog store per tenant instead

@@ -154,6 +154,13 @@ export class ProviderProbingService {
     return this.discovery.discoverModels(tenantId, providerId);
   }
 
+  /** Refresh a configured account, then retire stale route snapshots. */
+  async reconcileModels(tenantId: string | null, providerId: string, accountId: string) {
+    const result = await this.discovery.reconcileModels(tenantId, providerId, accountId);
+    if (result.observed > 0 || result.synced > 0) await this.snapshotInvalidator.invalidate();
+    return result;
+  }
+
   /** Full roster sync. See `ProbeDiscovery.syncModels`. */
   async syncModels(tenantId: string, providerId: string): Promise<{ synced: number }> {
     return this.discovery.syncModels(tenantId, providerId);

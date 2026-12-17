@@ -1,10 +1,11 @@
 import type { ModelDefinition } from "../provider-model-definition";
 import { isRecord } from "../../protocol/codecs";
-import { boundedUpstreamArray, boundedUpstreamNumber, sanitizeUpstreamLabel } from "../provider-sanitize";
+import { MAX_UPSTREAM_LIST_ITEMS, boundedUpstreamArray, boundedUpstreamNumber, sanitizeUpstreamLabel } from "../provider-sanitize";
 import { modelsDevCatalog } from "./models-dev-catalog";
 import { isResponsesNativeModelId } from "../provider-model-definition";
 import { composeAbortSignal } from "../authentication/oauth-flow-store";
 interface FetchModelsOptions {
+  readonly requireComplete?: boolean;
   readonly baseUrl: string;
   /**
    * Canonical provider id for this discovery run. Passed through to the base
@@ -39,6 +40,7 @@ export async function fetchOpenAICompatibleModels(
     });
     if (!response.ok) return null;
     const payload = (await response.json()) as unknown;
+    if (options.requireComplete && !completeModelListing(payload)) return null;
     const entries = extractEntries(payload);
     if (entries === null) return null;
     const byId = new Map<string, ModelDefinition>();
@@ -189,6 +191,16 @@ function capabilityImageInput(entry: Record<string, unknown>): boolean {
   const inputs = capabilities.input;
   if (!Array.isArray(inputs)) return false;
   return inputs.some((name) => typeof name === "string" && name.toLowerCase().includes("image"));
+}
+
+/** A page, truncated list or malformed ID cannot prove other IDs disappeared. */
+export function completeModelListing(payload: unknown): boolean {
+  if (isRecord(payload) && (payload.has_more || payload.hasMore || payload.next_page_token ||
+      payload.nextPageToken || payload.next_cursor || payload.nextCursor || payload.next)) return false;
+  const items = Array.isArray(payload) ? payload : isRecord(payload)
+    ? payload.data ?? payload.models ?? payload.items : undefined;
+  return Array.isArray(items) && items.length > 0 && items.length <= MAX_UPSTREAM_LIST_ITEMS &&
+    items.every(row => isRecord(row) && typeof row.id === "string" && sanitizeUpstreamLabel(row.id) === row.id);
 }
 
 function extractEntries(payload: unknown): readonly Record<string, unknown>[] | null {

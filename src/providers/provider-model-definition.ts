@@ -66,6 +66,8 @@ export interface ModelWarning {
 
 /** Canonical static metadata for one provider model. */
 export interface ModelDefinition {
+  /** A supplementary listing failed. Retain the last complete metadata on refresh. */
+  readonly partialMetadata?: boolean;
   readonly modelId: string;
   readonly wireFamily: WireFamily;
   /**

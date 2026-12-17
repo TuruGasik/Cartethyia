@@ -1,4 +1,4 @@
-// Route catalog row reads: the thirteen-row-set fan-out that loads the
+// Route catalog row reads: the query fan-out that loads the
 // persisted catalog once per snapshot. Every query is a column projection (see
 // `route-catalog-helpers.ts`) so the payload stays at what the snapshot
 // actually reads. The pure build over these rows lives in
@@ -6,6 +6,7 @@
 
 import { asc, eq, ne } from "drizzle-orm";
 import type { CartethyiaDatabase } from "../../persistence/db-handle";
+import { readModelExclusions, type ModelExclusions } from "../../providers/discovery/model-exclusions";
 import {
   cliToolMappings,
   cliToolSettings,
@@ -73,10 +74,11 @@ type PoolSettingRouteRow = {
 /** A row of `console_settings` as the snapshot read sees it. */
 type SettingsRouteRow = { tenantId: string | null; preferences: ConsoleSettingsPreferences };
 
-/** The thirteen row sets behind one snapshot load. */
+/** The row sets behind one snapshot load. */
 export interface CatalogRead {
   providerRows: readonly ProviderRouteRow[];
   modelRows: readonly ModelRouteRow[];
+  modelExclusions: ModelExclusions;
   accountRows: readonly AccountRouteRow[];
   aliasRows: readonly AliasRouteRow[];
   comboRows: readonly ComboRouteRow[];
@@ -99,6 +101,7 @@ export async function readCatalogRows(db: CartethyiaDatabase): Promise<CatalogRe
   const [
     providerRows,
     modelRows,
+    modelExclusions,
     accountRows,
     aliasRows,
     comboRows,
@@ -113,6 +116,7 @@ export async function readCatalogRows(db: CartethyiaDatabase): Promise<CatalogRe
   ] = await Promise.all([
     db.select(PROVIDER_COLUMNS).from(providers).where(eq(providers.enabled, true)),
     db.select(MODEL_COLUMNS).from(models),
+    readModelExclusions(db),
     db
       .select(ACCOUNT_COLUMNS)
       .from(providerAccounts)
@@ -138,6 +142,7 @@ export async function readCatalogRows(db: CartethyiaDatabase): Promise<CatalogRe
   return {
     providerRows,
     modelRows,
+    modelExclusions,
     accountRows,
     aliasRows,
     comboRows,

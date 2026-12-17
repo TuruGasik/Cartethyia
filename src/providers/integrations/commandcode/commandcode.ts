@@ -60,10 +60,8 @@ export function defineCommandCodeModel(row: ModelHelperRow): ModelDefinition {
  * `vision: true` on every row is the catalog's own declaration for this
  * provider; a model that rejects an image answers for itself.
  *
- * This is the offline seed. It is superseded by `discoverCommandCodeModels`
- * whenever a fetch succeeds, and `seedBundledModels` prunes any row this list
- * stops declaring — so an id Command Code retires disappears on the next boot
- * rather than lingering as a card that can only ever fail.
+ * The offline seed supplies the boot catalog. Scheduled discovery refreshes
+ * metadata and suppresses confirmed absences separately per account.
  */
 export const COMMANDCODE_MODELS: readonly ModelDefinition[] = [
   defineCommandCodeModel({ id: "MiniMaxAI/MiniMax-M2.5", providerId: COMMANDCODE_PROVIDER_ID, wireFamily: "responses", endpoint: COMMANDCODE_GENERATE_PATH, ctx: 200000, reasoning: true, toolCall: true, vision: true }),

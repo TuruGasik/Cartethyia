@@ -147,10 +147,11 @@ export function openAIModelDiscovery(
     readonly headers?: (credential: string) => Readonly<Record<string, string>>;
   },
 ): () => Promise<ProviderModelDiscovery> {
-  return async () => async ({ baseUrl, credential, fetcher }) => {
+  return async () => async ({ baseUrl, credential, fetcher, requireComplete }) => {
     const { fetchOpenAICompatibleModels } = await import("../discovery/openai-model-discovery");
     return fetchOpenAICompatibleModels({
       baseUrl: options?.transformBaseUrl?.(baseUrl) ?? baseUrl,
+      requireComplete: requireComplete === true,
       providerId,
       ...(options?.headers ? { headers: options.headers(credential) } : {}),
       ...(fetcher ? { fetcher } : {}),

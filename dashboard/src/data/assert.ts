@@ -314,8 +314,15 @@ export function assertModels(value: unknown): ModelCatalogEntry[] {
     ) {
       throw invalidResponse("Invalid model response");
     }
-    // Still loose against every new field: only the warning array is projected,
-    // and only when the server actually sent one.
+    const discovery = model.discovery;
+    if (discovery !== undefined && (
+      !isRecord(discovery) || typeof discovery.checkedAt !== "string" ||
+      !Number.isFinite(Date.parse(discovery.checkedAt)) ||
+      typeof discovery.firstSeenRecently !== "boolean" || typeof discovery.metadataChanged !== "boolean" ||
+      !["active", "missing", "suspended", "retired"].every(key =>
+        typeof discovery[key] === "number" && Number.isSafeInteger(discovery[key]) && discovery[key] >= 0) ||
+      !isStringArray(discovery.affectedCombos)
+    )) throw invalidResponse("Invalid model discovery summary");
     const warnings = looseWarnings(model.warnings);
     return (warnings === undefined
       ? model

@@ -198,6 +198,7 @@ export function resolveRouteUserAgent(
 export interface MergedModelRow {
   providerId: string;
   modelId: string;
+  source: string | null;
   wireFamily: WireFamily;
   dialect?: string | null;
   serviceKind: ServiceKind;
@@ -223,6 +224,7 @@ export function mergeModelCatalog(
     .map((row) => ({
       providerId: row.providerId,
       modelId: row.modelId,
+      source: row.source,
       wireFamily: row.wireFamily as WireFamily,
       ...(row.dialect === null ? {} : { dialect: row.dialect }),
       serviceKind: row.serviceKind as ServiceKind,
@@ -263,6 +265,7 @@ export const PROVIDER_COLUMNS = {
 export const MODEL_COLUMNS = {
   providerId: models.providerId,
   modelId: models.modelId,
+  source: models.source,
   wireFamily: models.wireFamily,
   dialect: models.dialect,
   serviceKind: models.serviceKind,

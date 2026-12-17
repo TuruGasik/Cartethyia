@@ -35,6 +35,47 @@ Verified in code only. `bespokeWire` = the adapter frames its own protocol, not 
 | dashscope | Alibaba's mainland DashScope coding host, plain bearer on `https://coding.dashscope.aliyuncs.com/v1`. Distinct from `alibabacp` (Token Plan on `token-plan.*.maas.aliyuncs.com`). Live `/v1/models` discovery plus an 8-row static floor. |
 | factory / cloudflareai / alibabacp catalogs | Static rosters in `integrations/*/*-models.ts`; none publishes a listable endpoint, so the catalog is the list. Limits come from the base catalog via `models-dev-catalog.ts` remaps; capability is declared per row. |
 
+## Scheduled model discovery
+
+The `model-catalog-sync` task starts 135 seconds after boot and runs every
+2 hours. It defers during foreground load and processes up to 40 accounts
+sequentially within a 45-second pass, resuming after the last attempted account.
+Add the task name to `CARTETHYIA_DISABLED_TASKS` to stop future scans. Existing
+observations survive restarts and remain in effect until a later valid scan.
+
+Only enabled providers with a configured active account are eligible. An
+account in cooldown, missing its required credential, owned by a suspended
+tenant or marked authentication-invalid is skipped. A public provider needs
+an explicit credential-less account. Built-ins must have a supported live
+listing (see `LIVE_LISTINGS` in `src/workers/model-catalog-sweep.ts`).
+Recommendation lists and static fallbacks cannot establish absence. Custom
+providers need an owning tenant and a registered upstream matching their URL.
+The task uses the console's validated network binding and reads listings only.
+It sends no generation probes, claims or subscription requests.
+
+A valid listing adds new model IDs using the provider's discovery adapter.
+Manual rows and operator enable/disable choices stay intact. A model missing
+from three successive valid listings is suspended for that account. If at
+least half the tracked IDs disappear together, the new roster must match
+across three checks. After seven days of confirmed absence the next check
+marks the model retired. Neither transition deletes the model. Reappearance
+clears the exclusion. An empty or failed fetch leaves the last observation
+intact. CommandCode and generic OpenAI-compatible listings with explicit
+pagination markers or invalid IDs are skipped during automatic scans.
+
+Routing skips suspended and retired account/model pairs, including for
+direct provider-qualified requests. Combos retain their remaining members.
+The public model list hides confirmed absences when no other active account
+can supply that ID. A listing is evidence of catalog membership only.
+Generation still depends on the plan, quota, account health and request.
+
+In the provider's **LLM** section, **Catalog monitor** shows the last successful
+check and model counts across visible active accounts. A model can appear
+in multiple states if accounts disagree. **View changes** lists missing and
+suspended IDs, affected combos, and models first observed or changed in the
+last 24 hours. The initial scan counts as first observation. **Fetch models**
+is an explicit interactive import and does not advance the miss counter.
+
 ## Commandcode Go and ZCode Start Plan
 
 Commandcode Go is a subscription tier of `commandcode`, not another provider.
@@ -60,7 +101,9 @@ still owns the roster and wire; client-only aliases are not imported. If the
 client view is unavailable, models remain discoverable without those hints.
 Plan and effort hints are preview-only, not account eligibility or routing
 rules. Newly added models retain the discovered image capability and output
-limit; existing built-in rows are not rewritten by discovery.
+limit. The scheduled scan also updates matching built-in CommandCode rows
+from complete metadata. If the optional client view fails, existing metadata
+is retained and the Provider API still determines membership.
 Conversation session headers retain the caller's identity. The envelope uses
 that identity directly when it is a valid UUID, otherwise a stable UUID-shaped
 hash; requests without a conversation receive a fresh UUID thread.

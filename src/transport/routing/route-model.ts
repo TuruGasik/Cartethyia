@@ -283,6 +283,7 @@ export interface NormalizedQuotaFact {
 }
 
 import type { ComboStrategy, PoolRoutingStrategy, ProviderRoutingStrategy } from "../../persistence/schema";
+import type { ModelExclusions } from "../../providers/discovery/model-exclusions";
 import { providerRoutingStrategy } from "../../persistence/schema";
 
 export { type ProviderRoutingStrategy };
@@ -300,6 +301,8 @@ export interface RouteSnapshot {
   readonly revision: RoutingRevision;
   readonly candidates: readonly RouteCandidate[];
   readonly aliases: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  /** Confirmed absences survive removal of the last candidate and gate passthrough. */
+  readonly modelExclusions?: ModelExclusions;
   /** CLI source→target mappings, enabled only for API keys with the feature scope. */
   readonly cli_aliases?: Readonly<Record<string, Readonly<Record<string, string>>>>;
   readonly combos: Readonly<Record<string, Readonly<Record<string, ComboDefinition>>>>;
@@ -710,6 +713,7 @@ export class InMemoryRouteSnapshotService implements RouteSnapshotService {
       revision,
       candidates: Object.freeze([...built.candidates]) as readonly RouteCandidate[],
       aliases: Object.freeze({ ...built.aliases }),
+      ...(built.modelExclusions ? { modelExclusions: built.modelExclusions } : {}),
       ...(built.cli_aliases ? { cli_aliases: Object.freeze({ ...built.cli_aliases }) } : {}),
       combos: Object.freeze({ ...built.combos }),
       ...(providerRouting ? { providerRouting } : {}),

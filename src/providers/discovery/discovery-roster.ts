@@ -6,9 +6,9 @@
  * account-selection helper (`usableAccount`). The facade delegates here with
  * the same injected dependencies.
  */
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { CartethyiaDatabase } from "../../persistence/db-handle";
-import { models, providerAccounts } from "../../persistence/schema";
+import { models, providerAccounts, providers } from "../../persistence/schema";
 import type { WireFamily } from "../../protocol/canonical-model";
 import { isRecord } from "../../protocol/codecs";
 import { GatewayError } from "../../protocol/gateway-error";
@@ -41,47 +41,41 @@ import {
   modelDiscoveryBaseUrl,
   resolveByokWireProfile,
 } from "../operations/byok-wire-profile";
+import { activeDiscoveryAccountFilter } from "./active-accounts";
+import { reconcileCatalog } from "./catalog-reconciliation";
 import type { ProbeEngineDeps } from "./probe-deps";
 import {
   asFetchLike,
   asOutboundBinding,
 } from "./probe-runner";
 
-/** The account a credential-scoped discovery will use, with its non-secret
- * auth configuration. Selection is unchanged — first usable row, preferring a
- * tenant-owned one — so discovery and dispatch agree on which account answered.
- */
-  /**
-   * The account a model-listing fetch will use, with its non-secret auth
-   * configuration. Selection is unchanged — first usable row, preferring a
-   * tenant-owned one — so discovery and dispatch agree on which account
-   * answered.
-   *
-   * A credential-less (`none`) account IS a usable selection: it is the
-   * "Public Key" row a no-key custom provider registers, and returning it lets
-   * discovery list that upstream's models with no credential. Only a row that
-   * claims a credential but stores none stays unusable — that one would send an
-   * empty `Authorization` header.
-   */
+/** Interactive discovery prefers a tenant account and may list a public
+ * endpoint anonymously. Scheduled discovery always supplies an account ID. */
 async function usableAccount(
   db: CartethyiaDatabase,
-  tenantId: string,
+  tenantId: string | null,
   providerId: string,
+  accountId?: string,
 ): Promise<{
   readonly secret: string;
   readonly label?: string;
   readonly authState?: Readonly<Record<string, unknown>>;
 } | undefined> {
-  const rows = await db
-    .select()
-    .from(providerAccounts)
-    .where(
-      and(
+  // Automatic runs are pinned to an exact active account. Never substitute
+  // a sibling or fall through to anonymous discovery when the scan is stale.
+  const usable = accountId !== undefined
+    ? (await db.select({ account: providerAccounts }).from(providerAccounts)
+        .innerJoin(providers, eq(providers.id, providerAccounts.providerId))
+        .where(and(
+          activeDiscoveryAccountFilter(),
+          eq(providerAccounts.id, accountId),
+          eq(providerAccounts.providerId, providerId),
+          tenantId === null ? isNull(providerAccounts.tenantId) : eq(providerAccounts.tenantId, tenantId),
+        )).limit(1))[0]?.account
+    : selectUsableAccount(await db.select().from(providerAccounts).where(and(
         eq(providerAccounts.providerId, providerId),
         globalOrOwnedBy(providerAccounts.tenantId, tenantId),
-      ),
-    );
-  const usable = selectUsableAccount(rows);
+      )));
   if (!usable) return undefined;
   if (usable.credentialKind === "none") {
     return {
@@ -94,8 +88,10 @@ async function usableAccount(
   }
   if (!usable.credentialCiphertext) return undefined;
   const authState = isRecord(usable.authState) ? usable.authState as Readonly<Record<string, unknown>> : undefined;
+  const secret = decryptCredentialToString(usable.credentialCiphertext);
+  if (accountId !== undefined && !secret.trim()) return undefined;
   return {
-    secret: decryptCredentialToString(usable.credentialCiphertext),
+    secret,
     ...(typeof usable.label === "string" ? { label: usable.label } : {}),
     ...(authState === undefined ? {} : { authState }),
   };
@@ -148,8 +144,9 @@ export class ProbeDiscovery {
    * surface can say whose roster it is showing.
    */
   async discoverModels(
-    tenantId: string,
+    tenantId: string | null,
     providerId: string,
+    accountId?: string,
   ): Promise<{
     readonly supported: boolean;
     readonly models: readonly ModelDefinition[];
@@ -161,11 +158,16 @@ export class ProbeDiscovery {
       readonly baseUrl: string | undefined;
     };
   }> {
+    const account = await usableAccount(this.db, tenantId, providerId, accountId);
+    if (accountId !== undefined && !account) {
+      return { supported: false, models: [], wire: {
+        providerRow: undefined, supportedWireFamilies: undefined, baseUrl: undefined,
+      } };
+    }
     const outbound = asOutboundBinding(await this.outboundFetchFor(tenantId, providerId));
     try {
       const discoveryFetch = asFetchLike(outbound.fetch);
       const resolver = await this.providerRegistry.resolveModelDiscovery(providerId);
-      const account = await usableAccount(this.db, tenantId, providerId);
       const providerRow = await loadProviderWireRow(this.db, providerId);
       if (resolver) {
         // `providerBaseUrl` throws for a non-bundled id; a custom provider can
@@ -178,6 +180,7 @@ export class ProbeDiscovery {
         try {
           discovered = await resolver({
             baseUrl: effectiveBaseUrl,
+            requireComplete: accountId !== undefined,
             credential: account?.secret ?? "",
             ...(discoveryFetch ? { fetcher: discoveryFetch } : {}),
             ...(account?.authState === undefined ? {} : { authState: account.authState }),
@@ -211,6 +214,7 @@ export class ProbeDiscovery {
         try {
           discovered = await fetchOpenAICompatibleModels({
             baseUrl: modelsBaseUrl,
+            requireComplete: accountId !== undefined,
             providerId,
             headers: {
               // `"none"` makes `authHeaders` emit no auth header at all, so a
@@ -293,6 +297,24 @@ export class ProbeDiscovery {
     );
   }
 
+  /** Scheduled sync never uses a sibling account or an anonymous fallback. */
+  async reconcileModels(tenantId: string | null, providerId: string, accountId: string) {
+    const fresh = await this.discoverModels(tenantId, providerId, accountId);
+    if (!fresh.supported || !fresh.models.length) return { synced: 0, observed: 0 };
+    const ctx = wireContextFrom(fresh.wire.providerRow);
+    return reconcileCatalog(this.db, providerId, accountId, fresh.models, (tx, definitions) =>
+      this.persistDiscoveredModels(
+        providerId,
+        definitions,
+        modelId => resolveDiscoveredWire(modelId, ctx, undefined, this.defaultEndpoints),
+        ctx.endpointPathsByWireFamily,
+        fresh.wire.baseUrl,
+        fresh.wire.supportedWireFamilies,
+        undefined,
+        tx,
+      ));
+  }
+
   /**
    * Full sync: one fetch, upsert every id as `discovered` (or `auto_free`).
    * Its original prerequisite diagnostics are preserved: a custom provider
@@ -363,7 +385,9 @@ export class ProbeDiscovery {
     baseUrl?: string,
     supportedWireFamilies?: readonly WireFamily[],
     source?: "manual",
+    reconciliationTx?: CartethyiaDatabase,
   ): Promise<{ synced: number }> {
+    const db = reconciliationTx ?? this.db;
     // Static definitions are the injected bundled catalog; the probing service
     // and the console store are both handed the same startup-built map.
     const staticDefinitions: readonly ModelDefinition[] =
@@ -382,10 +406,11 @@ export class ProbeDiscovery {
     // rows for the same ids afterwards.
     const resolvedPairs: Array<{ modelId: string; endpointPath: string }> = [];
     const rows: Array<typeof models.$inferInsert> = [];
-    // A `manual` commit is an operator's subset, not a full roster. The
-    // builtin-id skip that protects sync from creating shadow rows would hide
-    // a legitimately selected operator row, so only sync applies it.
-    const skipBuiltinIds = source === undefined;
+    // A manual commit can select a builtin explicitly.
+    // CommandCode publishes authoritative wire/limits for the same generation
+    // path. Other builtins may have curated endpoints absent from their feed.
+    const refreshBuiltin = reconciliationTx !== undefined && providerId === "commandcode";
+    const skipBuiltinIds = source === undefined && !refreshBuiltin;
     // `(modelId, endpointPath)` is the row identity and the upsert's conflict
     // target, so a listing that repeats a pair (the bespoke discoveries return
     // raw upstream ids) would make a multi-row `ON CONFLICT DO UPDATE` fail with
@@ -412,7 +437,7 @@ export class ProbeDiscovery {
       const pairKey = `${modelId}\u0000${endpointPath}`;
       if (seenPairs.has(pairKey)) continue;
       seenPairs.add(pairKey);
-      const knownDefinition = staticDefinitions.find((definition) => definition.modelId === modelId);
+      const knownDefinition = refreshBuiltin ? undefined : staticDefinitions.find((definition) => definition.modelId === modelId);
       const sourceUpdatedAt = new Date();
       const metadata = {
         contextLimit: knownDefinition?.contextLimit ?? discDef?.contextLimit ?? null,
@@ -447,7 +472,7 @@ export class ProbeDiscovery {
         // an ordinary fetched one, and collapsing both into `discovered` lost
         // that distinction at the only point where it is still known.
         source:
-          source ?? (discDef?.freeTier === true ? "auto_free" : "discovered"),
+          source ?? (builtinIds.has(modelId) ? "builtin" : discDef?.freeTier === true ? "auto_free" : "discovered"),
         sourceUpdatedAt,
         enabled: true,
         ...(discDef?.dialect === undefined && knownDefinition?.dialect === undefined
@@ -459,12 +484,13 @@ export class ProbeDiscovery {
     // one round-trip per row. `excluded.*` reads the proposed row, so the update
     // set is the same columns the per-row upsert wrote.
     for (let offset = 0; offset < rows.length; offset += 500) {
-      await this.db
+      await db
         .insert(models)
         .values(rows.slice(offset, offset + 500))
         .onConflictDoUpdate({
           target: [models.providerId, models.modelId, models.endpointPath],
           set: {
+            wireFamily: sql`excluded.wire_family`,
             serviceKind: sql`excluded.service_kind`,
             contextLimit: sql`excluded.context_limit`,
             outputLimit: sql`excluded.output_limit`,
@@ -474,7 +500,9 @@ export class ProbeDiscovery {
             cost: sql`excluded.cost`,
             proOnly: sql`excluded.pro_only`,
             freeTier: sql`excluded.free_tier`,
-            warningMetadata: sql`excluded.warning_metadata`,
+            warningMetadata: reconciliationTx
+              ? sql`coalesce(excluded.warning_metadata, ${models.warningMetadata})`
+              : sql`excluded.warning_metadata`,
             dialect: sql`excluded.dialect`,
             // The proposed row's own source, not a constant: a free-tier
             // discovery and an ordinary one write the same upsert, and pinning
@@ -483,6 +511,7 @@ export class ProbeDiscovery {
             source: sql`excluded.source`,
             sourceUpdatedAt: sql`excluded.source_updated_at`,
           },
+          ...(source === "manual" ? {} : { setWhere: sql`coalesce(${models.source}, '') <> 'manual'` }),
         });
     }
     const synced = rows.length;
@@ -501,7 +530,7 @@ export class ProbeDiscovery {
         (pair) => sql`(${pair.modelId}, ${pair.endpointPath})`,
       );
       const ids = resolvedPairs.map((pair) => pair.modelId);
-      await this.db
+      await db
         .delete(models)
         .where(
           and(

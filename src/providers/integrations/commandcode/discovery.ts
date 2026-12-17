@@ -30,6 +30,7 @@
 import type { ModelDefinition } from "../../provider-model-definition";
 import { isRecord } from "../../../protocol/codecs";
 import { boundedUpstreamNumber, sanitizeUpstreamLabel } from "../../provider-sanitize";
+import { completeModelListing } from "../../discovery/openai-model-discovery";
 import type { ProviderModelDiscovery } from "../../discovery/discovery-types";
 import { COMMANDCODE_GENERATE_PATH, COMMANDCODE_PROVIDER_ID, defineCommandCodeModel } from "./commandcode";
 
@@ -120,7 +121,7 @@ export const discoverCommandCodeModels: ProviderModelDiscovery = async (
     ]);
     if (!response.ok) return null;
     const body: unknown = await response.json();
-    if (!isRecord(body)) return null;
+    if (!isRecord(body) || (input.requireComplete && !completeModelListing(body))) return null;
     const rows = Array.isArray(body["data"]) ? body["data"] : [];
     const byId = new Map<string, ModelDefinition>();
     for (const row of rows) {
@@ -143,24 +144,22 @@ export const discoverCommandCodeModels: ProviderModelDiscovery = async (
         ? MINIMUM_PLANS[rawPlan]
         : undefined;
       const outputLimit = boundedUpstreamNumber(metadata?.["maxOutputTokens"], { min: 1, max: MAX_CONTEXT });
-      byId.set(
+      const definition = defineCommandCodeModel({
         id,
-        defineCommandCodeModel({
-          id,
-          providerId: COMMANDCODE_PROVIDER_ID,
-          wireFamily,
-          endpoint: endpointPath,
-          // `null` when the row states no limit, which is not a guess: the
-          // routing ladder keeps its own fallback.
-          ctx: contextLimit ?? null,
-          reasoning: true,
-          toolCall: true,
-          vision: Array.isArray(modalities) && modalities.includes("image"),
-          ...(outputLimit !== undefined && Number.isInteger(outputLimit) ? { out: outputLimit } : {}),
-          ...(reasoningEfforts.length === 0 ? {} : { reasoningEfforts }),
-          ...(minimumPlan === undefined ? {} : { minimumPlan }),
-        }),
-      );
+        providerId: COMMANDCODE_PROVIDER_ID,
+        wireFamily,
+        endpoint: endpointPath,
+        // `null` when the row states no limit, which is not a guess: the
+        // routing ladder keeps its own fallback.
+        ctx: contextLimit ?? null,
+        reasoning: true,
+        toolCall: true,
+        vision: Array.isArray(modalities) && modalities.includes("image"),
+        ...(outputLimit !== undefined && Number.isInteger(outputLimit) ? { out: outputLimit } : {}),
+        ...(reasoningEfforts.length === 0 ? {} : { reasoningEfforts }),
+        ...(minimumPlan === undefined ? {} : { minimumPlan }),
+      });
+      byId.set(id, metadata === undefined ? { ...definition, partialMetadata: true } : definition);
     }
     if (byId.size === 0) return null;
     return [...byId.values()].sort((a, b) => a.modelId.localeCompare(b.modelId));
