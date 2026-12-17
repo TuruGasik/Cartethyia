@@ -17,6 +17,8 @@ const CEDAR_URL = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_
 const JUNIPER_URL = "https://api.anthropic.com/api/oauth/usage?at_wall=1&skip_spend=1";
 
 function cedarPayload() {
+  const now = Date.now();
+  const day = 24 * 60 * 60 * 1000;
   return {
     cedar_ember: {
       eligible: true,
@@ -26,8 +28,8 @@ function cedarPayload() {
           resets_left: 2,
           usable_now: true,
           label: "Claude limit reset",
-          starts_at: "2026-11-01T00:00:00Z",
-          ends_at: "2026-11-30T00:00:00Z",
+          starts_at: new Date(now - day).toISOString(),
+          ends_at: new Date(now + day).toISOString(),
         },
       ],
       next_grant_id: "grant-1",
